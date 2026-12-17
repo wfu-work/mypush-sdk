@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="zh-Hans">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MyPush Android SDK Maven Repository</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; max-width: 720px; margin: 48px auto; padding: 0 20px; color: #1d1d1f; line-height: 1.6; }
+    pre { background: #f5f5f7; padding: 14px 16px; border-radius: 10px; overflow-x: auto; font-size: 13px; }
+    code { font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+    a { color: #007aff; text-decoration: none; }
+  </style>
+</head>
+<body>
+  <h1>MyPush Android SDK Maven Repository</h1>
+  <p>Public zero-token Maven repository for <code>com.xiaoxi.mypush:mypush-sdk</code> (latest: <code>0.1.0</code>).</p>
+  <pre><code>// settings.gradle.kts
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+        maven("https://wfu-work.github.io/mypush-sdk/maven")
+    }
+}
+
+// app/build.gradle.kts
+dependencies {
+    implementation("com.xiaoxi.mypush:mypush-sdk:0.1.0")
+}</code></pre>
+  <p>Metadata: <a href="./maven/com/xiaoxi/mypush/mypush-sdk/maven-metadata.xml">maven-metadata.xml</a> · Repo: <a href="https://github.com/wfu-work/mypush-sdk">wfu-work/mypush-sdk</a></p>
+</body>
+</html>

@@ -1,0 +1,132 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "com.xiaoxi.mypush",
+    "module": "mypush-sdk",
+    "version": "0.1.0",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "9.9.4"
+    }
+  },
+  "variants": [
+    {
+      "name": "releaseVariantReleaseApiPublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-api"
+      },
+      "files": [
+        {
+          "name": "mypush-sdk-0.1.0.aar",
+          "url": "mypush-sdk-0.1.0.aar",
+          "size": 154509,
+          "sha512": "641624ccfd528e90bc2eec7c42694fc1f032e8eb1313513c76873a0ff2c2a95eabbb7800fe88743cf59c1810b5725bb822d50203b3d7bfc555a4d19b8823759c",
+          "sha256": "33e57b95a37d0d90550c06814c08a4a59d36bb30228f2a2ffaf722cacb9f4b09",
+          "sha1": "b3693cbe229af3d47f10f4aa6b94ed2ad61c707d",
+          "md5": "9cd0649e16d3f56c2196fcde50d331fb"
+        }
+      ]
+    },
+    {
+      "name": "releaseVariantReleaseRuntimePublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-runtime"
+      },
+      "dependencies": [
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.5.0"
+          }
+        },
+        {
+          "group": "androidx.core",
+          "module": "core-ktx",
+          "version": {
+            "requires": "1.19.1"
+          }
+        },
+        {
+          "group": "androidx.work",
+          "module": "work-runtime-ktx",
+          "version": {
+            "requires": "2.10.0"
+          },
+          "excludes": [
+            {
+              "group": "org.jetbrains.kotlin",
+              "module": "kotlin-stdlib-jdk8"
+            },
+            {
+              "group": "org.jetbrains.kotlin",
+              "module": "kotlin-stdlib-jdk7"
+            }
+          ]
+        },
+        {
+          "group": "com.squareup.okhttp3",
+          "module": "okhttp",
+          "version": {
+            "requires": "5.5.1"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-serialization-json",
+          "version": {
+            "requires": "1.13.0"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-coroutines-android",
+          "version": {
+            "requires": "1.11.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "mypush-sdk-0.1.0.aar",
+          "url": "mypush-sdk-0.1.0.aar",
+          "size": 154509,
+          "sha512": "641624ccfd528e90bc2eec7c42694fc1f032e8eb1313513c76873a0ff2c2a95eabbb7800fe88743cf59c1810b5725bb822d50203b3d7bfc555a4d19b8823759c",
+          "sha256": "33e57b95a37d0d90550c06814c08a4a59d36bb30228f2a2ffaf722cacb9f4b09",
+          "sha1": "b3693cbe229af3d47f10f4aa6b94ed2ad61c707d",
+          "md5": "9cd0649e16d3f56c2196fcde50d331fb"
+        }
+      ]
+    },
+    {
+      "name": "releaseVariantReleaseSourcePublication",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "mypush-sdk-0.1.0-sources.jar",
+          "url": "mypush-sdk-0.1.0-sources.jar",
+          "size": 22745,
+          "sha512": "38bc40d7aaebad3528babe4d27da81be381a0cf1d25b0841bd8cb429c2f74cf824abc472e9e3396271a0f9dff77796eadd3deb01f5b0f6af84aec380a36a458a",
+          "sha256": "90ba1560d8d1755ff34938d63f57a1f0a206ec42a9c53e2df78d3c0970130303",
+          "sha1": "33502b526523eb97d2aa785555144883aeaaef85",
+          "md5": "6011f1be2327508633561a304b71715f"
+        }
+      ]
+    }
+  ]
+}
