@@ -5,10 +5,17 @@ package mypush
 import (
 	"bytes"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -20,6 +27,17 @@ const (
 	PriorityNormal Priority = "normal"
 	PriorityHigh   Priority = "high"
 	PriorityUrgent Priority = "urgent"
+)
+
+// DefaultWebhookMaxSkew is the recommended replay-protection window (+/- 5 minutes)
+// for VerifyWebhookSignature.
+const DefaultWebhookMaxSkew = 5 * time.Minute
+
+var (
+	// ErrInvalidWebhookSignature indicates a malformed or mismatched X-MyPush-Signature header.
+	ErrInvalidWebhookSignature = errors.New("mypush: invalid webhook signature")
+	// ErrExpiredWebhookTimestamp indicates X-MyPush-Timestamp falls outside the allowed skew window.
+	ErrExpiredWebhookTimestamp = errors.New("mypush: webhook timestamp outside allowed skew window")
 )
 
 // Target selects which devices under the app receive a push message.
@@ -47,20 +65,29 @@ type PushRequest struct {
 
 // Delivery summarizes a single device or webhook delivery attempt.
 type Delivery struct {
-	ID          string   `json:"id"`
-	MsgID       string   `json:"msg_id"`
-	EventID     string   `json:"event_id"`
-	EventType   string   `json:"event_type"`
-	DeviceID    string   `json:"device_id,omitempty"`
-	DeviceLabel string   `json:"device_label,omitempty"`
-	Mode        string   `json:"mode"`
-	Priority    Priority `json:"priority"`
-	Status      string   `json:"status"`
-	Seq         int64    `json:"seq,omitempty"`
-	Error       string   `json:"error,omitempty"`
+	ID           string    `json:"id"`
+	MsgID        string    `json:"msg_id"`
+	EventID      string    `json:"event_id"`
+	EventType    string    `json:"event_type"`
+	AppID        string    `json:"app_id,omitempty"`
+	AppName      string    `json:"app_name,omitempty"`
+	DeviceID     string    `json:"device_id,omitempty"`
+	DeviceLabel  string    `json:"device_label,omitempty"`
+	RouteID      string    `json:"route_id,omitempty"`
+	Mode         string    `json:"mode"`
+	Priority     Priority  `json:"priority"`
+	Title        string    `json:"title,omitempty"`
+	Body         string    `json:"body,omitempty"`
+	DeepLink     string    `json:"deep_link,omitempty"`
+	Seq          int64     `json:"seq,omitempty"`
+	Status       string    `json:"status"`
+	AckLatencyMs int64     `json:"ack_latency_ms,omitempty"`
+	Error        string    `json:"error,omitempty"`
+	CreatedAt    time.Time `json:"created_at,omitempty"`
+	UpdatedAt    time.Time `json:"updated_at,omitempty"`
 }
 
-// PushResponse is returned by POST /api/v1/push.
+// PushResponse is returned by POST /api/v1/push and POST /push/{appId}/{eventType}.
 type PushResponse struct {
 	MsgID        string     `json:"msg_id"`
 	EventID      string     `json:"event_id"`
@@ -82,9 +109,10 @@ type HealthResponse struct {
 
 // APIError is returned when the MyPush server responds with a non-2xx status code.
 type APIError struct {
-	StatusCode int    `json:"-"`
-	Code       string `json:"code"`
-	Message    string `json:"message"`
+	StatusCode int           `json:"-"`
+	Code       string        `json:"code"`
+	Message    string        `json:"message"`
+	RetryAfter time.Duration `json:"-"`
 }
 
 func (e *APIError) Error() string {
@@ -106,21 +134,155 @@ func WithHTTPClient(hc *http.Client) Option {
 	}
 }
 
-// WithTimeout configures the default HTTP request timeout.
+// WithTimeout configures the default HTTP request timeout without mutating caller-owned clients.
 func WithTimeout(d time.Duration) Option {
 	return func(c *Client) {
 		if d > 0 {
-			c.httpClient.Timeout = d
+			cp := *c.httpClient
+			cp.Timeout = d
+			c.httpClient = &cp
 		}
+	}
+}
+
+// WithMaxRetries configures automatic retries on HTTP 429, HTTP 5xx, and transient network errors.
+// Defaults to 2 retries. Pass 0 to disable retries.
+func WithMaxRetries(n int) Option {
+	return func(c *Client) {
+		if n < 0 {
+			n = 0
+		}
+		c.maxRetries = n
+	}
+}
+
+// WithRetryBaseDelay configures the initial exponential backoff delay when Retry-After is absent.
+// Defaults to 300ms.
+func WithRetryBaseDelay(d time.Duration) Option {
+	return func(c *Client) {
+		if d >= 0 {
+			c.retryBaseDelay = d
+		}
+	}
+}
+
+// PushOptions holds optional fields for PushSimple, PushToTags, Broadcast, and PushRequest builders.
+type PushOptions struct {
+	Priority  Priority
+	DeepLink  string
+	EventID   string
+	EventType string
+	TTLSec    int
+	Data      map[string]string
+	Aliases   []string
+}
+
+// PushOption customizes optional fields on shortcut push helpers and PushSimple.
+type PushOption func(*PushOptions)
+
+// WithPriority sets the notification priority ("normal", "high", or "urgent").
+func WithPriority(p Priority) PushOption {
+	return func(o *PushOptions) {
+		o.Priority = p
+	}
+}
+
+// WithDeepLink sets the click-through deep link URI (maps to Click header in PushSimple).
+func WithDeepLink(link string) PushOption {
+	return func(o *PushOptions) {
+		o.DeepLink = link
+	}
+}
+
+// WithEventID sets the 24-hour idempotency deduplication key (maps to X-Event-Id in PushSimple).
+func WithEventID(id string) PushOption {
+	return func(o *PushOptions) {
+		o.EventID = id
+	}
+}
+
+// WithEventType sets the logical event category used for routing rule matching.
+func WithEventType(eventType string) PushOption {
+	return func(o *PushOptions) {
+		o.EventType = eventType
+	}
+}
+
+// WithTTL sets the offline inbox retention TTL in seconds.
+func WithTTL(ttlSec int) PushOption {
+	return func(o *PushOptions) {
+		if ttlSec > 0 {
+			o.TTLSec = ttlSec
+		}
+	}
+}
+
+// WithData sets arbitrary string key-value extras delivered to the client SDK.
+func WithData(data map[string]string) PushOption {
+	return func(o *PushOptions) {
+		if len(data) == 0 {
+			return
+		}
+		cp := make(map[string]string, len(data))
+		for k, v := range data {
+			cp[k] = v
+		}
+		o.Data = cp
+	}
+}
+
+// WithAliases targets specific user aliases when calling PushSimple (?alias=a,b).
+func WithAliases(aliases ...string) PushOption {
+	return func(o *PushOptions) {
+		var filtered []string
+		for _, a := range aliases {
+			if trimmed := strings.TrimSpace(a); trimmed != "" {
+				filtered = append(filtered, trimmed)
+			}
+		}
+		o.Aliases = filtered
+	}
+}
+
+// ApplyPushOptions applies PushOption modifiers onto a PushRequest.
+func ApplyPushOptions(req *PushRequest, opts ...PushOption) {
+	if req == nil || len(opts) == 0 {
+		return
+	}
+	var po PushOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&po)
+		}
+	}
+	if po.Priority != "" {
+		req.Priority = po.Priority
+	}
+	if po.DeepLink != "" {
+		req.DeepLink = po.DeepLink
+	}
+	if po.EventID != "" {
+		req.EventID = po.EventID
+	}
+	if po.EventType != "" {
+		req.EventType = po.EventType
+	}
+	if po.TTLSec > 0 {
+		req.TTLSec = po.TTLSec
+	}
+	if len(po.Data) > 0 {
+		req.Data = po.Data
 	}
 }
 
 // Client sends server-side push messages to a MyPush Push Center.
 type Client struct {
-	serverURL  string
-	appID      string
-	appSecret  string
-	httpClient *http.Client
+	serverURL      string
+	appID          string
+	appSecret      string
+	httpClient     *http.Client
+	maxRetries     int
+	retryBaseDelay time.Duration
 }
 
 // NewClient constructs a MyPush server SDK client authenticated with AppID + AppSecret.
@@ -132,6 +294,8 @@ func NewClient(serverURL, appID, appSecret string, opts ...Option) *Client {
 		httpClient: &http.Client{
 			Timeout: 10 * time.Second,
 		},
+		maxRetries:     2,
+		retryBaseDelay: 300 * time.Millisecond,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -141,34 +305,165 @@ func NewClient(serverURL, appID, appSecret string, opts ...Option) *Client {
 	return c
 }
 
+// Validate checks that serverURL, appID, and appSecret are properly configured.
+func (c *Client) Validate() error {
+	if c == nil {
+		return errors.New("mypush: client is nil")
+	}
+	if c.serverURL == "" {
+		return errors.New("mypush: serverURL is required")
+	}
+	if !strings.HasPrefix(c.serverURL, "http://") && !strings.HasPrefix(c.serverURL, "https://") {
+		return errors.New("mypush: serverURL must start with http:// or https://")
+	}
+	if c.appID == "" {
+		return errors.New("mypush: appID is required")
+	}
+	if c.appSecret == "" {
+		return errors.New("mypush: appSecret is required")
+	}
+	return nil
+}
+
+func shouldRetryStatus(statusCode int) bool {
+	return statusCode == http.StatusTooManyRequests || (statusCode >= 500 && statusCode <= 599)
+}
+
+func parseRetryAfter(raw string) (time.Duration, bool) {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return 0, false
+	}
+	if secs, err := strconv.ParseFloat(v, 64); err == nil && !math.IsNaN(secs) && !math.IsInf(secs, 0) {
+		if secs <= 0 {
+			return 0, true
+		}
+		return time.Duration(secs * float64(time.Second)), true
+	}
+	if t, err := http.ParseTime(v); err == nil {
+		d := time.Until(t)
+		if d < 0 {
+			d = 0
+		}
+		return d, true
+	}
+	return 0, false
+}
+
+func (c *Client) retryDelay(attempt int, retryAfter time.Duration, hasRetryAfter bool) time.Duration {
+	if hasRetryAfter {
+		if retryAfter < 0 {
+			return 0
+		}
+		return retryAfter
+	}
+	if c.retryBaseDelay <= 0 {
+		return 0
+	}
+	return c.retryBaseDelay * time.Duration(1<<attempt)
+}
+
+func sleepWithContext(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return ctx.Err()
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func (c *Client) doRequest(
+	ctx context.Context,
+	method string,
+	endpoint string,
+	headers map[string]string,
+	body []byte,
+	maxRespBytes int64,
+) ([]byte, error) {
+	for attempt := 0; attempt <= c.maxRetries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		var bodyReader io.Reader
+		if body != nil {
+			bodyReader = bytes.NewReader(body)
+		}
+		httpReq, err := http.NewRequestWithContext(ctx, method, endpoint, bodyReader)
+		if err != nil {
+			return nil, err
+		}
+		for k, v := range headers {
+			httpReq.Header.Set(k, v)
+		}
+
+		resp, err := c.httpClient.Do(httpReq)
+		if err != nil {
+			if ctx.Err() != nil || attempt >= c.maxRetries {
+				return nil, err
+			}
+			if waitErr := sleepWithContext(ctx, c.retryDelay(attempt, 0, false)); waitErr != nil {
+				return nil, waitErr
+			}
+			continue
+		}
+
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes))
+		_ = resp.Body.Close()
+		if readErr != nil {
+			if ctx.Err() != nil || attempt >= c.maxRetries {
+				return nil, readErr
+			}
+			if waitErr := sleepWithContext(ctx, c.retryDelay(attempt, 0, false)); waitErr != nil {
+				return nil, waitErr
+			}
+			continue
+		}
+
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return raw, nil
+		}
+
+		retryAfter, hasRetryAfter := parseRetryAfter(resp.Header.Get("Retry-After"))
+		apiErr := &APIError{
+			StatusCode: resp.StatusCode,
+			Message:    strings.TrimSpace(string(raw)),
+			RetryAfter: retryAfter,
+		}
+		_ = json.Unmarshal(raw, apiErr)
+
+		if shouldRetryStatus(resp.StatusCode) && attempt < c.maxRetries {
+			if waitErr := sleepWithContext(ctx, c.retryDelay(attempt, retryAfter, hasRetryAfter)); waitErr != nil {
+				return nil, waitErr
+			}
+			continue
+		}
+		return nil, apiErr
+	}
+	return nil, errors.New("mypush: request failed after retries")
+}
+
 // Push dispatches a structured push request to POST /api/v1/push.
 func (c *Client) Push(ctx context.Context, req PushRequest) (*PushResponse, error) {
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
 	body, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("marshal push request: %w", err)
 	}
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.serverURL+"/api/v1/push", bytes.NewReader(body))
+	headers := map[string]string{
+		"Content-Type":  "application/json",
+		"X-App-Id":      c.appID,
+		"Authorization": "Bearer " + c.appSecret,
+	}
+	raw, err := c.doRequest(ctx, http.MethodPost, c.serverURL+"/api/v1/push", headers, body, 1<<20)
 	if err != nil {
 		return nil, err
-	}
-	httpReq.Header.Set("Content-Type", "application/json")
-	httpReq.Header.Set("X-App-Id", c.appID)
-	httpReq.Header.Set("Authorization", "Bearer "+c.appSecret)
-
-	resp, err := c.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		apiErr := &APIError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(raw))}
-		_ = json.Unmarshal(raw, apiErr)
-		return nil, apiErr
 	}
 	var out PushResponse
 	if err := json.Unmarshal(raw, &out); err != nil {
@@ -199,7 +494,32 @@ func (c *Client) PushToDevice(ctx context.Context, deviceID, title, body string,
 	})
 }
 
+// PushToTags sends a push notification targeted to all devices matching any of the given tags.
+func (c *Client) PushToTags(ctx context.Context, tags []string, title, body string, opts ...PushOption) (*PushResponse, error) {
+	req := PushRequest{
+		Title:    title,
+		Body:     body,
+		Priority: PriorityHigh,
+		Target:   Target{Tags: append([]string(nil), tags...)},
+	}
+	ApplyPushOptions(&req, opts...)
+	return c.Push(ctx, req)
+}
+
+// Broadcast sends a push notification to all registered devices under the configured app.
+func (c *Client) Broadcast(ctx context.Context, title, body string, opts ...PushOption) (*PushResponse, error) {
+	req := PushRequest{
+		Title:    title,
+		Body:     body,
+		Priority: PriorityHigh,
+		Target:   Target{Broadcast: true},
+	}
+	ApplyPushOptions(&req, opts...)
+	return c.Push(ctx, req)
+}
+
 // PushTemplate sends a push rendered by a server-managed template code and variables.
+// Priority is omitted so the server template's configured priority takes effect unless overridden.
 func (c *Client) PushTemplate(ctx context.Context, templateCode string, vars map[string]string, target Target) (*PushResponse, error) {
 	return c.Push(ctx, PushRequest{
 		TemplateCode: templateCode,
@@ -208,27 +528,123 @@ func (c *Client) PushTemplate(ctx context.Context, templateCode string, vars map
 	})
 }
 
+// PushSimple sends a lightweight one-liner push via POST /push/{appId}/{eventType}
+// using plain-text body and Title / Priority / Click / X-Event-Id headers.
+// By default broadcasts to all app devices; pass WithAliases(...) to target specific aliases.
+func (c *Client) PushSimple(ctx context.Context, eventType, title, body string, opts ...PushOption) (*PushResponse, error) {
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	evType := strings.TrimSpace(eventType)
+	if evType == "" {
+		return nil, errors.New("mypush: eventType is required for PushSimple")
+	}
+	var po PushOptions
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&po)
+		}
+	}
+	endpoint := fmt.Sprintf("%s/push/%s/%s", c.serverURL, url.PathEscape(c.appID), url.PathEscape(evType))
+	if len(po.Aliases) > 0 {
+		q := url.Values{}
+		q.Set("alias", strings.Join(po.Aliases, ","))
+		endpoint += "?" + q.Encode()
+	}
+	headers := map[string]string{
+		"Content-Type":  "text/plain; charset=utf-8",
+		"X-App-Id":      c.appID,
+		"Authorization": "Bearer " + c.appSecret,
+	}
+	if t := strings.TrimSpace(title); t != "" {
+		headers["Title"] = t
+	}
+	if po.Priority != "" {
+		headers["Priority"] = string(po.Priority)
+	}
+	if po.DeepLink != "" {
+		headers["Click"] = po.DeepLink
+	}
+	if po.EventID != "" {
+		headers["X-Event-Id"] = po.EventID
+	}
+
+	raw, err := c.doRequest(ctx, http.MethodPost, endpoint, headers, []byte(body), 1<<20)
+	if err != nil {
+		return nil, err
+	}
+	var out PushResponse
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return nil, fmt.Errorf("decode push response: %w", err)
+	}
+	return &out, nil
+}
+
 // Health checks GET /healthz on the configured MyPush server.
 func (c *Client) Health(ctx context.Context) (*HealthResponse, error) {
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, c.serverURL+"/healthz", nil)
+	if c == nil || c.serverURL == "" {
+		return nil, errors.New("mypush: serverURL is required")
+	}
+	if !strings.HasPrefix(c.serverURL, "http://") && !strings.HasPrefix(c.serverURL, "https://") {
+		return nil, errors.New("mypush: serverURL must start with http:// or https://")
+	}
+	raw, err := c.doRequest(ctx, http.MethodGet, c.serverURL+"/healthz", nil, nil, 256<<10)
 	if err != nil {
 		return nil, err
-	}
-	resp, err := c.httpClient.Do(httpReq)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 256<<10))
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, &APIError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(raw))}
 	}
 	var out HealthResponse
 	if err := json.Unmarshal(raw, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
+}
+
+// VerifyWebhookSignature validates MyPush custom webhook HMAC-SHA256 headers:
+// X-MyPush-Timestamp (unix seconds) and X-MyPush-Signature ("sha256=<hex>").
+//
+// If maxSkew > 0, timestamps older or newer than maxSkew relative to time.Now()
+// are rejected with ErrExpiredWebhookTimestamp to prevent replay attacks
+// (use DefaultWebhookMaxSkew = 5*time.Minute in production).
+// Pass maxSkew <= 0 to disable timestamp freshness validation (e.g. deterministic tests).
+func VerifyWebhookSignature(secret, timestamp, signature string, rawBody []byte, maxSkew time.Duration) error {
+	if secret == "" {
+		return fmt.Errorf("%w: webhook secret is empty", ErrInvalidWebhookSignature)
+	}
+	tsStr := strings.TrimSpace(timestamp)
+	if tsStr == "" {
+		return fmt.Errorf("%w: webhook timestamp is empty", ErrInvalidWebhookSignature)
+	}
+	ts, err := strconv.ParseInt(tsStr, 10, 64)
+	if err != nil || ts <= 0 {
+		return fmt.Errorf("%w: invalid webhook timestamp %q", ErrInvalidWebhookSignature, timestamp)
+	}
+	if maxSkew > 0 {
+		skew := time.Since(time.Unix(ts, 0))
+		if skew < 0 {
+			skew = -skew
+		}
+		if skew > maxSkew {
+			return fmt.Errorf("%w: skew %s exceeds max %s", ErrExpiredWebhookTimestamp, skew.Round(time.Second), maxSkew)
+		}
+	}
+
+	sig := strings.TrimSpace(signature)
+	if len(sig) < len("sha256=") || !strings.EqualFold(sig[:len("sha256=")], "sha256=") {
+		return fmt.Errorf("%w: signature must start with sha256=", ErrInvalidWebhookSignature)
+	}
+	gotDigest, err := hex.DecodeString(strings.ToLower(sig[len("sha256="):]))
+	if err != nil || len(gotDigest) != sha256.Size {
+		return fmt.Errorf("%w: malformed hex digest", ErrInvalidWebhookSignature)
+	}
+
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(tsStr))
+	_, _ = mac.Write([]byte("."))
+	_, _ = mac.Write(rawBody)
+	expected := mac.Sum(nil)
+
+	if !hmac.Equal(gotDigest, expected) {
+		return fmt.Errorf("%w: digest mismatch", ErrInvalidWebhookSignature)
+	}
+	return nil
 }

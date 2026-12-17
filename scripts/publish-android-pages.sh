@@ -7,12 +7,21 @@ ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 REMOTE="${REMOTE:-origin}"
 BRANCH="${BRANCH:-gh-pages}"
 
-REMOTE_URL="$(git -C "$ROOT" remote get-url "$REMOTE")"
+echo "==> Running Android SDK unit tests before publishing version ${SDK_VERSION}..."
+(
+  cd "$ROOT/android"
+  ANDROID_HOME="$ANDROID_HOME" ./gradlew \
+    :mypush-sdk:testDebugUnitTest \
+    -PmypushVersion="$SDK_VERSION" \
+    --no-configuration-cache
+)
+
+REMOTE_URL="${REMOTE_URL:-$(git -C "$ROOT" remote get-url "$REMOTE")}"
 TMP_DIR="$(mktemp -d "${TMPDIR:-/tmp}/mypush-maven-pages.XXXXXX")"
 cleanup() { rm -rf "$TMP_DIR"; }
 trap cleanup EXIT
 
-if git -C "$ROOT" ls-remote --exit-code --heads "$REMOTE" "$BRANCH" >/dev/null 2>&1; then
+if git ls-remote --exit-code --heads "$REMOTE_URL" "$BRANCH" >/dev/null 2>&1; then
   git clone --depth 1 --branch "$BRANCH" "$REMOTE_URL" "$TMP_DIR"
 else
   git init -b "$BRANCH" "$TMP_DIR"
@@ -71,8 +80,8 @@ if git -C "$TMP_DIR" diff --cached --quiet; then
   exit 0
 fi
 
-USER_NAME="$(git -C "$ROOT" config user.name || echo "wfu")"
-USER_EMAIL="$(git -C "$ROOT" config user.email || echo "noreply@github.com")"
+USER_NAME="${GIT_USER_NAME:-$(git -C "$ROOT" config user.name || echo "wfu")}"
+USER_EMAIL="${GIT_USER_EMAIL:-$(git -C "$ROOT" config user.email || echo "noreply@github.com")}"
 git -C "$TMP_DIR" -c user.name="$USER_NAME" -c user.email="$USER_EMAIL" commit -m "chore(maven): publish com.xiaoxi.mypush:mypush-sdk:${SDK_VERSION}"
 git -C "$TMP_DIR" push -u origin "$BRANCH"
 echo "==> Published com.xiaoxi.mypush:mypush-sdk:${SDK_VERSION} to https://wfu-work.github.io/mypush-sdk/maven"

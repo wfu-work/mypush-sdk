@@ -10,6 +10,7 @@
 [![Go](https://img.shields.io/badge/Go-1.24%2B%20%7C%20Zero--Deps-00ADD8?logo=go&logoColor=white)](#go-sdk)
 [![Node.js](https://img.shields.io/badge/Node.js-18%2B%20%7C%20ESM%20%2B%20TS-339933?logo=node.js&logoColor=white)](#nodejs--typescript-sdk)
 [![Python](https://img.shields.io/badge/Python-3.9%2B%20%7C%20Zero--Deps-3776AB?logo=python&logoColor=white)](#python-sdk)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
 [服务端主仓库 (mypush)](https://github.com/wfu-work/mypush) · [快速开始](#-快速开始) · [安全模型](#-双凭据安全模型) · [远程发布](#-构建测试与发布)
 
@@ -43,7 +44,7 @@ mypush-sdk/
 | 目录 | 平台 / 语言 | 角色 | 凭据 | 外部依赖 | 坐标 / 包名 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | [`android/mypush-sdk`](./android/mypush-sdk) | Android / Kotlin (`minSdk 26+`) | 终端接收与锁屏通知 | `appId` + `clientKey` | OkHttp / WorkManager / Serialization | `com.xiaoxi.mypush:mypush-sdk` |
-| [`go/`](./go) | Go `1.24+` | 业务服务端推送 | `appId` + `appSecret` | **0 第三方依赖** | `github.com/wfu-work/mypush-sdk/go/mypush` |
+| [`go/`](./go) | Go `1.24+` | 业务服务端推送 & Webhook 验签 | `appId` + `appSecret` | **0 第三方依赖** | `github.com/wfu-work/mypush-sdk/go/mypush` |
 | [`node/`](./node) | Node.js `18+` (ESM + TS) | 业务服务端推送 & Webhook 验签 | `appId` + `appSecret` | **0 第三方依赖** | `@xiaoxi/mypush-sdk` |
 | [`python/`](./python) | Python `3.9+` | 业务服务端推送 & Webhook 验签 | `appId` + `appSecret` | **0 第三方依赖** | `mypush-sdk` |
 
@@ -193,9 +194,15 @@ MyPushOemHelper.openOemAutoStartSettings(activity)
 | `workManagerFallbackMinutes` | `Long` | `15L` | WorkManager 兜底补拉周期（`0` 表示关闭，开启时 `>= 15` 分钟） |
 | `foregroundNotificationTitle` | `String` | `"推送服务运行中"` | 常驻前台服务通知标题 |
 | `foregroundNotificationText` | `String` | `"保持实时消息连接，确保锁屏及时送达"` | 常驻前台服务通知正文 |
+| `defaultChannelId` | `String` | `"mypush_messages_high"` | 高优先级（`high`）消息默认通知渠道 ID |
+| `defaultChannelName` | `String` | `"消息通知"` | 高优先级消息通知渠道名称 |
+| `urgentChannelId` | `String` | `"mypush_messages_urgent"` | 紧急（`urgent`）消息独立高优先级通知渠道 ID |
+| `urgentChannelName` | `String` | `"紧急提醒"` | 紧急消息通知渠道名称 |
 | `notificationIconRes` | `Int` | `0` | 通知小图标资源 ID（为 `0` 时使用内置默认图标） |
 | `deepLinkActivityClass` | `Class<out Activity>?` | `null` | 点击通知后唤起的 Activity |
 | `autoShowNotification` | `Boolean` | `true` | 收到消息后是否自动弹出系统通知 |
+| `normalChannelId` | `String` | `"mypush_messages_normal"` | 普通优先级（`normal`）消息通知渠道 ID |
+| `normalChannelName` | `String` | `"普通通知"` | 普通优先级消息通知渠道名称 |
 
 </details>
 
@@ -231,6 +238,8 @@ func main() {
 		"app_xxxx",
 		"mps_xxxx", // 服务端专用 AppSecret
 		mypush.WithTimeout(10*time.Second),
+		mypush.WithMaxRetries(2),
+		mypush.WithRetryBaseDelay(300*time.Millisecond),
 	)
 
 	// 1. 按别名发送推送
@@ -247,7 +256,7 @@ func main() {
 	}
 	log.Printf("msg_id=%s online=%d queued=%d", resp.MsgID, resp.OnlineSent, resp.QueuedCount)
 
-	// 2. 使用服务端消息模板发送（支持 {{var}} 变量渲染与锁屏脱敏）
+	// 2. 使用服务端消息模板发送（支持 {{var}} 变量渲染与锁屏脱敏；不传 priority 时自动沿用模板优先级）
 	_, err = cli.PushTemplate(
 		context.Background(),
 		"approval_req",
@@ -256,6 +265,22 @@ func main() {
 	)
 	if err != nil {
 		log.Fatal(err)
+	}
+
+	// 3. 按标签 / 广播 / 极简通道（POST /push/{appId}/{eventType}）发送
+	_, _ = cli.PushToTags(context.Background(), []string{"ops", "prod"}, "磁盘预警", "使用率 92%", mypush.WithPriority(mypush.PriorityUrgent), mypush.WithTTL(1800))
+	_, _ = cli.Broadcast(context.Background(), "维护公告", "今晚 23:00 例行维护", mypush.WithPriority(mypush.PriorityNormal))
+	_, _ = cli.PushSimple(context.Background(), "ci.build", "CI 绿灯", "main 分支全部通过", mypush.WithAliases("admin"))
+
+	// 4. 可选：自定义 Webhook HMAC-SHA256 验签与防重放校验（推荐 ±5 分钟窗口）
+	if err := mypush.VerifyWebhookSignature(
+		"whsec_xxxx",
+		r.Header.Get("X-MyPush-Timestamp"),
+		r.Header.Get("X-MyPush-Signature"),
+		rawBody,
+		mypush.DefaultWebhookMaxSkew, // 5 * time.Minute；传 0 可在离线单测中关闭时间窗口检查
+	); err != nil {
+		log.Printf("webhook rejected: %v", err)
 	}
 }
 ```
@@ -282,26 +307,33 @@ const cli = new MyPushClient({
   serverUrl: "https://push.example.com",
   appId: "app_xxxx",
   appSecret: "mps_xxxx",
+  maxRetries: 2,
+  retryBaseDelayMs: 300,
 });
 
-// 按别名推送
+// 按别名 / 标签 / 广播推送
 const resp = await cli.pushToAlias("admin", {
   title: "服务发布完成",
   body: "生产环境镜像已滚动升级完毕",
   priority: Priority.HIGH,
   deepLink: "myapp://deploy/latest",
+  ttlSec: 3600,
 });
 console.log("msg_id:", resp.msg_id, "online:", resp.online_sent, "queued:", resp.queued_count);
 
-// 按服务端模板推送
+await cli.pushToTags(["ops", "prod"], { title: "CPU 告警", body: "负载超过 90%", priority: Priority.URGENT });
+await cli.broadcast({ title: "系统公告", body: "维护已完成", priority: Priority.NORMAL });
+
+// 按服务端模板推送（不指定 priority 时保留服务端模板配置的优先级）
 await cli.pushTemplate("session_done", { host: "MacAir" }, { tags: ["prod"] });
 
-// 可选：自定义 Webhook HMAC-SHA256 验签
+// 可选：自定义 Webhook HMAC-SHA256 验签（默认校验 ±300s 防重放窗口，传 0 可关闭窗口校验）
 const ok = verifyWebhookSignature(
   process.env.WEBHOOK_SECRET!,
   req.headers["x-mypush-timestamp"] as string,
   rawBody,
   req.headers["x-mypush-signature"] as string,
+  300,
 );
 ```
 
@@ -330,33 +362,65 @@ cli = MyPushClient(
     server_url="https://push.example.com",
     app_id="app_xxxx",
     app_secret="mps_xxxx",
+    max_retries=2,
+    retry_base_delay=0.3,
 )
 
-# 按别名推送
+# 按别名 / 标签 / 广播推送
 resp = cli.push_to_alias(
     alias="admin",
     title="训练任务已完成",
     body="模型评估指标已达标，点击查看报告",
     priority=Priority.HIGH,
     deep_link="myapp://jobs/latest",
+    ttl_sec=3600,
 )
 print(f"msg_id={resp.msg_id} online={resp.online_sent} queued={resp.queued_count}")
 
-# 按服务端模板推送
+cli.push_to_tags(["ops", "prod"], "GPU 告警", "显存占用 96%", priority=Priority.URGENT)
+cli.broadcast("维护公告", "今晚 23:00 升级", priority=Priority.NORMAL)
+
+# 按服务端模板推送（priority 默认为 None，不覆盖服务端模板配置的优先级）
 cli.push_template(
     template_code="job_done",
     vars={"job": "nightly-eval"},
     target=PushTarget(aliases=["admin"]),
 )
 
-# 可选：自定义 Webhook HMAC-SHA256 验签
+# 可选：自定义 Webhook HMAC-SHA256 验签（默认校验 ±300s 防重放窗口，max_skew_sec=0 可关闭窗口校验）
 ok = verify_webhook_signature(
     secret="whsec_xxxx",
     timestamp=headers["X-MyPush-Timestamp"],
     raw_body=raw_body,
     signature_header=headers["X-MyPush-Signature"],
+    max_skew_sec=300,
 )
 ```
+
+---
+
+## 🛡️ 服务端 SDK 重试、限流与 Webhook 防重放说明
+
+### 自动重试与 `Retry-After` 支持
+
+Go / Node.js / Python 三套服务端 SDK 均内置指数退避重试机制：
+
+- **触发条件**：仅对 `HTTP 429 Too Many Requests`、`HTTP 5xx` 与瞬时网络异常自动重试；`HTTP 400 / 401 / 403 / 404` 等客户端错误立即返回不重试。
+- **默认配置**：默认最多重试 `2` 次（共 `3` 次尝试），基础退避间隔 `300ms`（指数递增 `300ms -> 600ms`）。可通过 Go `WithMaxRetries` / `WithRetryBaseDelay`、Node `maxRetries` / `retryBaseDelayMs`、Python `max_retries` / `retry_base_delay` 自定义（设为 `0` 可关闭重试）。
+- **`Retry-After` 优先**：当服务端返回 `429` 或 `503` 并携带 `Retry-After` 响应头（支持秒数与 RFC 9110 HTTP-date 格式）时，SDK 自动按响应头建议时长等待后再重试；Go SDK 在等待期间实时响应 `ctx.Done()` 取消信号。
+- **幂等建议**：在业务关键推送中传入唯一 `event_id`（服务端提供 24 小时幂等去重），可确保重试期间不会产生重复通知。
+
+### Webhook HMAC-SHA256 验签与时间窗口（`maxSkew`）
+
+服务端派发自定义 Webhook 时附带 `X-MyPush-Timestamp`（Unix 秒级时间戳）与 `X-MyPush-Signature`（`sha256=<hex>`，签名原文为 `<timestamp>.<rawBody>`）：
+
+| SDK | 验签函数 | 防重放时间窗口参数 | 默认值 | 关闭窗口校验 |
+| :--- | :--- | :--- | :--- | :--- |
+| Go | `mypush.VerifyWebhookSignature(secret, timestamp, signature, rawBody, maxSkew)` | `maxSkew time.Duration` | 推荐 `mypush.DefaultWebhookMaxSkew`（`5m`） | `<= 0` |
+| Node.js | `verifyWebhookSignature(secret, timestamp, rawBody, signatureHeader, maxSkewSec)` | `maxSkewSec?: number` | `300`（±5 分钟） | `0` |
+| Python | `verify_webhook_signature(secret, timestamp, raw_body, signature_header, max_skew_sec=300)` | `max_skew_sec: int` | `300`（±5 分钟） | `0` |
+
+启用时间窗口后，超过当前时间 `±maxSkew` 的过期或未来时间戳会被直接拒绝，防止历史请求重放攻击；单元测试中可传入 `0` 以验证固定夹具签名。
 
 ---
 
@@ -395,6 +459,7 @@ GITHUB_ACTOR=wfu-work GITHUB_TOKEN=ghp_xxx make publish-android-github SDK_VERSI
 
 ---
 
-## 🔗 相关项目
+## 🔗 相关项目与协议
 
 - **[`wfu-work/mypush`](https://github.com/wfu-work/mypush)**：MyPush 私有统一推送中心服务端（零 CGO Go + SQLite WAL + WebSocket Hub）与双端管理控制台（macOS 原生桌面端 + 内嵌 WebGL2 控制台）。
+- **开源协议**：本项目基于 [MIT License](./LICENSE) 开源。

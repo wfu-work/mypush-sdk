@@ -96,6 +96,19 @@ afterEvaluate {
                     name.set("MyPush Android SDK")
                     description.set("Zero-GMS Android push notification SDK for MyPush self-hosted push center.")
                     url.set("https://github.com/wfu-work/mypush-sdk")
+                    licenses {
+                        license {
+                            name.set("The MIT License")
+                            url.set("https://opensource.org/licenses/MIT")
+                        }
+                    }
+                    developers {
+                        developer {
+                            id.set("wfu-work")
+                            name.set("MyPush Maintainers")
+                            url.set("https://github.com/wfu-work")
+                        }
+                    }
                     scm {
                         url.set("https://github.com/wfu-work/mypush-sdk")
                         connection.set("scm:git:git://github.com/wfu-work/mypush-sdk.git")

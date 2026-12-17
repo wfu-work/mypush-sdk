@@ -65,6 +65,29 @@ object SampleBus {
         }
     }
 
+    fun restoreOnColdStart(context: Context) {
+        val prefs = context.getSharedPreferences("mypush_sample_cfg", Context.MODE_PRIVATE)
+        val serverUrl = prefs.getString("server_url", "")?.trim().orEmpty()
+        val appId = prefs.getString("app_id", "")?.trim().orEmpty()
+        val clientKey = prefs.getString("client_key", "")?.trim().orEmpty()
+        MyPush.setListener(listener)
+        if (serverUrl.isNotBlank() && appId.isNotBlank() && clientKey.isNotBlank()) {
+            runCatching {
+                val cfg = MyPushConfig(
+                    serverUrl = serverUrl,
+                    appId = appId,
+                    clientKey = clientKey,
+                    keepAliveMode = KeepAliveMode.REMOTE_MESSAGING_FGS,
+                    autoStartOnBoot = true,
+                    workManagerFallbackMinutes = 15L,
+                    deepLinkActivityClass = MainActivity::class.java,
+                )
+                MyPush.init(context, cfg, listener)
+            }.getOrElse { }
+        }
+        loadSaved(context)
+    }
+
     fun loadSaved(context: Context) {
         val prefs = context.getSharedPreferences("mypush_sample_cfg", Context.MODE_PRIVATE)
         _state.update {
@@ -132,7 +155,6 @@ object SampleBus {
 class MyPushSampleApp : Application() {
     override fun onCreate() {
         super.onCreate()
-        SampleBus.loadSaved(this)
-        MyPush.setListener(SampleBus.listener)
+        SampleBus.restoreOnColdStart(this)
     }
 }

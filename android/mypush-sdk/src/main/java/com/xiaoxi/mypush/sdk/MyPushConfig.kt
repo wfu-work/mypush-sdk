@@ -41,6 +41,8 @@ data class MyPushConfig(
     @DrawableRes val notificationIconRes: Int = 0,
     val deepLinkActivityClass: Class<out Activity>? = null,
     val autoShowNotification: Boolean = true,
+    val normalChannelId: String = "mypush_messages_normal",
+    val normalChannelName: String = "普通通知",
 ) {
     fun normalizedServerUrl(): String = serverUrl.trim().trimEnd('/')
 

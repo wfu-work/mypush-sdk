@@ -15,15 +15,19 @@ import com.xiaoxi.mypush.sdk.internal.MyPushService
 import com.xiaoxi.mypush.sdk.internal.NotificationRenderer
 import com.xiaoxi.mypush.sdk.internal.PullSyncWorker
 import com.xiaoxi.mypush.sdk.internal.PushApiClient
+import com.xiaoxi.mypush.sdk.internal.PushApiException
 import com.xiaoxi.mypush.sdk.internal.PushTransport
 import com.xiaoxi.mypush.sdk.internal.SharedPrefsKeyValueStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 
 /**
@@ -38,10 +42,16 @@ import java.util.concurrent.atomic.AtomicReference
  */
 object MyPush {
     private const val PERIODIC_WORK_NAME = "mypush_offline_pull_worker"
+    private const val MAX_PULL_PAGES = 10
+    private const val PULL_PAGE_LIMIT = 50
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val initialized = AtomicBoolean(false)
     private val started = AtomicBoolean(false)
+    private val revoked = AtomicBoolean(false)
+    private val configVersionCounter = AtomicLong(0L)
+    private val metadataMutationSeq = AtomicLong(0L)
+    private val registerMutex = Mutex()
     private val listenerRef = AtomicReference<MyPushListener?>(null)
     private val extraTransports = CopyOnWriteArrayList<PushTransport>()
 
@@ -65,7 +75,27 @@ object MyPush {
         private set
 
     @Volatile
+    private var diagnosticsProvider: () -> MyPushDiagnostics.Report = {
+        val ctx = appContext
+        if (ctx != null) {
+            MyPushDiagnostics.check(ctx, config?.defaultChannelId)
+        } else {
+            MyPushDiagnostics.Report(
+                notificationsEnabled = true,
+                postNotificationPermissionGranted = true,
+                batteryUnrestricted = false,
+                lockscreenPublic = true,
+                manufacturer = Build.MANUFACTURER.orEmpty(),
+            )
+        }
+    }
+
+    @Volatile
     private var currentState: ConnectionState = ConnectionState.DISCONNECTED
+
+    internal fun configVersion(): Long = configVersionCounter.get()
+
+    internal fun isDeviceRevoked(): Boolean = revoked.get()
 
     /**
      * Initializes MyPush SDK with [config]. Safe to call from Application.onCreate().
@@ -82,10 +112,58 @@ object MyPush {
         this.apiClient = PushApiClient(config.normalizedServerUrl())
         this.renderer = NotificationRenderer(ctx, config)
         this.renderer?.ensureChannels()
+        this.diagnosticsProvider = { MyPushDiagnostics.check(ctx, config.defaultChannelId) }
         if (listener != null) {
             listenerRef.set(listener)
         }
+        revoked.set(false)
+        configVersionCounter.incrementAndGet()
         initialized.set(true)
+    }
+
+    /**
+     * Pure-JVM test injection helper (avoids Android Context / SharedPreferences in unit tests).
+     */
+    internal fun initForTesting(
+        config: MyPushConfig,
+        store: DeviceStore,
+        apiClient: PushApiClient,
+        listener: MyPushListener? = null,
+        diagnostics: MyPushDiagnostics.Report = MyPushDiagnostics.Report(
+            notificationsEnabled = true,
+            postNotificationPermissionGranted = true,
+            batteryUnrestricted = true,
+            lockscreenPublic = true,
+            manufacturer = "TestOEM",
+        ),
+    ) {
+        config.validate()
+        store.saveConfig(config)
+        appContext = null
+        this.config = config
+        this.store = store
+        this.apiClient = apiClient
+        this.renderer = null
+        this.diagnosticsProvider = { diagnostics }
+        listenerRef.set(listener)
+        revoked.set(false)
+        started.set(false)
+        currentState = ConnectionState.DISCONNECTED
+        configVersionCounter.incrementAndGet()
+        initialized.set(true)
+    }
+
+    internal fun resetForTesting() {
+        appContext = null
+        config = null
+        store = null
+        apiClient = null
+        renderer = null
+        listenerRef.set(null)
+        revoked.set(false)
+        started.set(false)
+        currentState = ConnectionState.DISCONNECTED
+        initialized.set(false)
     }
 
     /**
@@ -119,10 +197,11 @@ object MyPush {
     fun start() {
         val ctx = appContext ?: error("MyPush.init() must be called before start()")
         val cfg = config ?: error("MyPush.init() must be called before start()")
+        revoked.set(false)
         started.set(true)
         store?.setServiceEnabled(true)
 
-        // Start foreground remoteMessaging service when configured
+        // Start foreground remoteMessaging service when configured; stop it if switched to PULL_ONLY
         if (cfg.keepAliveMode == KeepAliveMode.REMOTE_MESSAGING_FGS) {
             val intent = Intent(ctx, MyPushService::class.java)
             try {
@@ -130,9 +209,11 @@ object MyPush {
             } catch (_: Throwable) {
                 // If Android 14+ restricts background FGS start during boot, WorkManager still guarantees delivery.
             }
+        } else {
+            runSafely { ctx.stopService(Intent(ctx, MyPushService::class.java)) }
         }
 
-        // Schedule periodic WorkManager offline pull fallback
+        // Schedule or cancel periodic WorkManager offline pull fallback
         if (cfg.workManagerFallbackMinutes >= 15L) {
             val constraints = Constraints.Builder()
                 .setRequiredNetworkType(NetworkType.CONNECTED)
@@ -146,8 +227,10 @@ object MyPush {
                 ExistingPeriodicWorkPolicy.UPDATE,
                 req,
             )
+        } else {
+            WorkManager.getInstance(ctx).cancelUniqueWork(PERIODIC_WORK_NAME)
         }
-        extraTransports.forEach { it.start() }
+        extraTransports.forEach { runSafely { it.start() } }
     }
 
     /**
@@ -157,9 +240,9 @@ object MyPush {
         val ctx = appContext ?: return
         started.set(false)
         store?.setServiceEnabled(false)
-        ctx.stopService(Intent(ctx, MyPushService::class.java))
-        WorkManager.getInstance(ctx).cancelUniqueWork(PERIODIC_WORK_NAME)
-        extraTransports.forEach { it.stop() }
+        runSafely { ctx.stopService(Intent(ctx, MyPushService::class.java)) }
+        runSafely { WorkManager.getInstance(ctx).cancelUniqueWork(PERIODIC_WORK_NAME) }
+        extraTransports.forEach { runSafely { it.stop() } }
         notifyConnectionState(ConnectionState.DISCONNECTED)
     }
 
@@ -169,9 +252,11 @@ object MyPush {
     fun bindAlias(alias: String) {
         val clean = alias.trim()
         val st = store ?: return
+        metadataMutationSeq.incrementAndGet()
         st.setAlias(clean)
+        st.setMetadataDirty(true)
         scope.launch {
-            syncMetadata()
+            runSafely { syncMetadata() }
         }
     }
 
@@ -181,9 +266,11 @@ object MyPush {
     fun setTags(tags: List<String>) {
         val cleaned = tags.map { it.trim() }.filter { it.isNotEmpty() }.distinct()
         val st = store ?: return
+        metadataMutationSeq.incrementAndGet()
         st.setTags(cleaned)
+        st.setMetadataDirty(true)
         scope.launch {
-            syncMetadata()
+            runSafely { syncMetadata() }
         }
     }
 
@@ -192,7 +279,7 @@ object MyPush {
      */
     fun syncNow() {
         scope.launch {
-            pullAndProcessOffline()
+            runSafely { pullAndProcessOffline() }
         }
     }
 
@@ -215,108 +302,252 @@ object MyPush {
     /**
      * Evaluates notification permission, battery whitelist, and lockscreen channel visibility.
      */
-    fun diagnose(context: Context): MyPushDiagnostics.Report = MyPushDiagnostics.check(context)
+    fun diagnose(context: Context): MyPushDiagnostics.Report =
+        MyPushDiagnostics.check(context, config?.defaultChannelId)
 
-    internal suspend fun ensureRegistered(context: Context): Pair<String, String>? {
-        if (!ensureRestored(context)) return null
+    internal fun onTransportConnected() {
+        val st = store ?: return
+        if (st.isMetadataDirty()) {
+            scope.launch {
+                runSafely { syncMetadata() }
+            }
+        }
+    }
+
+    internal fun handleDeviceRevoked() {
+        revoked.set(true)
+        started.set(false)
+        store?.clearDeviceAuth(clearDeviceId = true)
+        store?.setServiceEnabled(false)
+        appContext?.let { ctx ->
+            runSafely { ctx.stopService(Intent(ctx, MyPushService::class.java)) }
+            runSafely { WorkManager.getInstance(ctx).cancelUniqueWork(PERIODIC_WORK_NAME) }
+        }
+        extraTransports.forEach { runSafely { it.stop() } }
+        notifyConnectionState(ConnectionState.DISCONNECTED)
+    }
+
+    internal suspend fun ensureRegistered(context: Context? = appContext): Pair<String, String>? {
+        return try {
+            ensureRegisteredOrThrow(context)
+        } catch (e: PushApiException) {
+            if (e.isDeviceRevoked) {
+                handleDeviceRevoked()
+                null
+            } else {
+                throw e
+            }
+        }
+    }
+
+    internal suspend fun ensureRegisteredOrThrow(context: Context? = appContext): Pair<String, String>? {
+        if (revoked.get()) return null
+        if (context != null && !ensureRestored(context)) return null
         val cfg = config ?: return null
         val st = store ?: return null
         val api = apiClient ?: return null
 
-        val existingId = st.deviceId()
-        val existingTok = st.deviceToken()
-        if (existingId.isNotBlank() && existingTok.isNotBlank()) {
-            return existingId to existingTok
-        }
+        return registerMutex.withLock {
+            if (revoked.get()) return@withLock null
+            val existingId = st.deviceId()
+            val existingTok = st.deviceToken()
+            if (existingId.isNotBlank() && existingTok.isNotBlank()) {
+                return@withLock existingId to existingTok
+            }
 
-        val diag = MyPushDiagnostics.check(context)
-        val res = api.register(
-            appId = cfg.appId,
-            clientKey = cfg.clientKey,
-            installId = st.getOrCreateInstallId(),
-            alias = st.alias(),
-            tags = st.tags(),
-            manufacturer = Build.MANUFACTURER.orEmpty(),
-            model = Build.MODEL.orEmpty(),
-            osVersion = "Android ${Build.VERSION.RELEASE.orEmpty()} (API ${Build.VERSION.SDK_INT})",
-            sdkVersion = BuildConfig.SDK_VERSION,
-            batteryUnrestricted = diag.batteryUnrestricted,
-            lockscreenPublic = diag.lockscreenPublic,
-        )
-        st.saveRegistration(res.deviceId, res.deviceToken, res.lastSeq, res.heartbeatSec)
-        listenerRef.get()?.onRegistered(res.deviceId)
-        return res.deviceId to res.deviceToken
+            val seqBefore = metadataMutationSeq.get()
+            val diag = diagnosticsProvider()
+            val res = try {
+                api.register(
+                    appId = cfg.appId,
+                    clientKey = cfg.clientKey,
+                    installId = st.getOrCreateInstallId(),
+                    alias = st.alias(),
+                    tags = st.tags(),
+                    manufacturer = Build.MANUFACTURER.orEmpty(),
+                    model = Build.MODEL.orEmpty(),
+                    osVersion = currentOsVersion(),
+                    sdkVersion = BuildConfig.SDK_VERSION,
+                    batteryUnrestricted = diag.batteryUnrestricted,
+                    lockscreenPublic = diag.lockscreenPublic,
+                )
+            } catch (e: PushApiException) {
+                if (e.isDeviceRevoked) {
+                    handleDeviceRevoked()
+                }
+                throw e
+            }
+            st.saveRegistration(res.deviceId, res.deviceToken, res.lastSeq, res.heartbeatSec)
+            if (metadataMutationSeq.get() == seqBefore) {
+                st.setMetadataDirty(false)
+            }
+            runSafely { listenerRef.get()?.onRegistered(res.deviceId) }
+            res.deviceId to res.deviceToken
+        }
     }
 
-    internal suspend fun syncMetadata() {
-        val ctx = appContext ?: return
-        val st = store ?: return
-        val api = apiClient ?: return
-        val (_, token) = ensureRegistered(ctx) ?: return
-        val diag = MyPushDiagnostics.check(ctx)
-        runCatching {
+    private suspend fun <T> withDeviceAuthRetry(block: suspend (token: String) -> T): T? {
+        if (revoked.get()) return null
+        val st = store ?: return null
+        val (_, token) = ensureRegistered(appContext) ?: return null
+        return try {
+            block(token)
+        } catch (e: PushApiException) {
+            when {
+                e.isDeviceRevoked -> {
+                    handleDeviceRevoked()
+                    null
+                }
+                e.isUnauthorized -> {
+                    st.clearDeviceAuth()
+                    val (_, refreshedToken) = ensureRegistered(appContext) ?: return null
+                    try {
+                        block(refreshedToken)
+                    } catch (retryErr: PushApiException) {
+                        if (retryErr.isDeviceRevoked) {
+                            handleDeviceRevoked()
+                            null
+                        } else {
+                            throw retryErr
+                        }
+                    }
+                }
+                else -> throw e
+            }
+        }
+    }
+
+    internal suspend fun syncMetadata(): Boolean {
+        if (revoked.get()) return false
+        val st = store ?: return false
+        val api = apiClient ?: return false
+        val seqBefore = metadataMutationSeq.get()
+        val diag = diagnosticsProvider()
+
+        val ok = withDeviceAuthRetry { token ->
             api.updateDevice(
                 deviceToken = token,
                 req = SDKUpdateDeviceRequest(
                     alias = st.alias(),
                     tags = st.tags(),
+                    osVersion = currentOsVersion(),
                     batteryUnrestricted = diag.batteryUnrestricted,
                     lockscreenPublic = diag.lockscreenPublic,
                     sdkVersion = BuildConfig.SDK_VERSION,
                 ),
             )
+            true
+        } ?: false
+
+        if (ok && metadataMutationSeq.get() == seqBefore) {
+            st.setMetadataDirty(false)
         }
+        return ok
     }
 
     internal suspend fun pullAndProcessOffline(): Int {
-        val ctx = appContext ?: return 0
+        if (revoked.get()) return 0
         val st = store ?: return 0
         val api = apiClient ?: return 0
-        val (_, token) = ensureRegistered(ctx) ?: return 0
 
-        val pulled = api.pull(token, st.lastSeq())
-        if (pulled.messages.isEmpty()) {
-            if (pulled.latestSeq > st.lastSeq()) {
-                st.updateLastSeq(pulled.latestSeq)
+        if (st.isMetadataDirty()) {
+            runSafely { syncMetadata() }
+            if (revoked.get()) return 0
+        }
+
+        var totalProcessed = 0
+        var page = 0
+
+        while (page < MAX_PULL_PAGES && !revoked.get()) {
+            page++
+            var usedSinceSeq = st.lastSeq()
+            val pulled = withDeviceAuthRetry { token ->
+                val currentSince = st.lastSeq()
+                usedSinceSeq = currentSince
+                api.pull(token, currentSince, PULL_PAGE_LIMIT)
+            } ?: break
+
+            if (pulled.messages.isEmpty()) {
+                if (pulled.latestSeq > st.lastSeq()) {
+                    st.updateLastSeq(pulled.latestSeq)
+                }
+                break
             }
-            return 0
+
+            val ackIds = mutableListOf<String>()
+            var pageMaxSeq = usedSinceSeq
+            for (msg in pulled.messages) {
+                handleIncomingMessage(msg, advanceSeq = false)
+                if (msg.msgId.isNotBlank()) ackIds.add(msg.msgId)
+                if (msg.seq > pageMaxSeq) pageMaxSeq = msg.seq
+            }
+            totalProcessed += pulled.messages.size
+
+            // Advance lastSeq ONLY AFTER server ACK succeeds so failed ACKs never orphan inbox rows.
+            val acked = withDeviceAuthRetry { token ->
+                api.ack(token, ackIds, pageMaxSeq)
+                true
+            } ?: break
+
+            val morePages = when (pulled.hasMore) {
+                true -> true
+                false -> false
+                null -> pulled.messages.size >= PULL_PAGE_LIMIT && pageMaxSeq > usedSinceSeq
+            }
+
+            if (acked) {
+                val persistedSeq = if (morePages) pageMaxSeq else maxOf(pageMaxSeq, pulled.latestSeq)
+                st.updateLastSeq(persistedSeq)
+            }
+
+            if (!morePages) break
         }
-        val ackIds = mutableListOf<String>()
-        var maxSeq = st.lastSeq()
-        for (msg in pulled.messages) {
-            handleIncomingMessage(msg)
-            if (msg.msgId.isNotBlank()) ackIds.add(msg.msgId)
-            if (msg.seq > maxSeq) maxSeq = msg.seq
-        }
-        st.updateLastSeq(maxOf(maxSeq, pulled.latestSeq))
-        runCatching { api.ack(token, ackIds, maxSeq) }
-        return pulled.messages.size
+        return totalProcessed
     }
 
-    internal fun handleIncomingMessage(msg: MyPushMessage): Boolean {
+    internal fun handleIncomingMessage(msg: MyPushMessage, advanceSeq: Boolean = true): Boolean {
         val st = store ?: return false
-        if (msg.seq > st.lastSeq()) {
+        if (advanceSeq && msg.seq > st.lastSeq()) {
             st.updateLastSeq(msg.seq)
         }
         val dedupKey = msg.eventId.ifBlank { msg.msgId }
         if (dedupKey.isNotBlank() && !st.markEventSeenIfNew(dedupKey)) {
             return false // Already displayed within 24h dedup window
         }
-        val consumed = listenerRef.get()?.onMessageReceived(msg) ?: false
+        val consumed = runCatching {
+            listenerRef.get()?.onMessageReceived(msg) ?: false
+        }.getOrDefault(false)
         if (!consumed && config?.autoShowNotification == true) {
-            renderer?.show(msg)
+            runSafely { renderer?.show(msg) }
         }
         return true
     }
 
     internal fun notifyNotificationClicked(msg: MyPushMessage) {
-        listenerRef.get()?.onNotificationClicked(msg)
+        runSafely { listenerRef.get()?.onNotificationClicked(msg) }
     }
 
     internal fun notifyConnectionState(state: ConnectionState) {
         if (currentState != state) {
             currentState = state
-            listenerRef.get()?.onConnectionStateChanged(state)
+            runSafely { listenerRef.get()?.onConnectionStateChanged(state) }
+        }
+    }
+
+    private inline fun runSafely(block: () -> Any?) {
+        try {
+            block().let { }
+        } catch (_: Throwable) {
+            // Isolate host callbacks and best-effort OS calls
+        }
+    }
+
+    private fun currentOsVersion(): String {
+        val release = Build.VERSION.RELEASE.orEmpty()
+        return if (Build.VERSION.SDK_INT > 0) {
+            "Android $release (API ${Build.VERSION.SDK_INT})"
+        } else {
+            "Android $release".trim()
         }
     }
 }

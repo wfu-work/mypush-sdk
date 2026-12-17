@@ -32,13 +32,22 @@ export interface PushDelivery {
   msg_id: string;
   event_id: string;
   event_type: string;
+  app_id?: string;
+  app_name?: string;
   device_id?: string;
   device_label?: string;
+  route_id?: string;
   mode: string;
   priority: PriorityValue;
-  status: string;
+  title?: string;
+  body?: string;
+  deep_link?: string;
   seq?: number;
+  status: string;
+  ack_latency_ms?: number;
   error?: string;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface PushResponse {
@@ -64,6 +73,8 @@ export interface MyPushClientOptions {
   appId: string;
   appSecret: string;
   timeoutMs?: number;
+  maxRetries?: number;
+  retryBaseDelayMs?: number;
   fetchImpl?: typeof fetch;
 }
 
@@ -74,28 +85,41 @@ export interface PushShortcutOptions {
   deepLink?: string;
   eventId?: string;
   eventType?: string;
+  ttlSec?: number;
   data?: Record<string, string>;
+}
+
+export interface PushTemplateExtraOptions extends Partial<PushRequest> {
+  deepLink?: string;
+  eventId?: string;
+  eventType?: string;
+  ttlSec?: number;
 }
 
 export declare class MyPushAPIError extends Error {
   readonly statusCode: number;
   readonly code: string;
   readonly apiMessage: string;
-  constructor(statusCode: number, code: string, message: string);
+  readonly retryAfterMs: number | null;
+  constructor(statusCode: number, code: string, message: string, retryAfterMs?: number | null);
 }
 
 export declare class MyPushClient {
   readonly serverUrl: string;
   readonly appId: string;
+  readonly maxRetries: number;
+  readonly retryBaseDelayMs: number;
   constructor(opts: MyPushClientOptions);
   push(req: PushRequest): Promise<PushResponse>;
   pushToAlias(alias: string, opts: PushShortcutOptions): Promise<PushResponse>;
   pushToDevice(deviceId: string, opts: PushShortcutOptions): Promise<PushResponse>;
+  pushToTags(tags: string | string[], opts: PushShortcutOptions): Promise<PushResponse>;
+  broadcast(opts: PushShortcutOptions): Promise<PushResponse>;
   pushTemplate(
     templateCode: string,
     vars?: Record<string, string>,
     target?: PushTarget,
-    extra?: Partial<PushRequest>
+    extra?: PushTemplateExtraOptions
   ): Promise<PushResponse>;
   health(): Promise<HealthResponse>;
 }
@@ -104,5 +128,6 @@ export declare function verifyWebhookSignature(
   secret: string,
   timestamp: string | number,
   rawBody: string | Buffer,
-  signatureHeader: string
+  signatureHeader: string,
+  maxSkewSec?: number
 ): boolean;

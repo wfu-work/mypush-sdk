@@ -61,6 +61,7 @@ internal data class SDKRegisterResponse(
 internal data class SDKUpdateDeviceRequest(
     @SerialName("alias") val alias: String? = null,
     @SerialName("tags") val tags: List<String>? = null,
+    @SerialName("os_version") val osVersion: String? = null,
     @SerialName("battery_unrestricted") val batteryUnrestricted: Boolean? = null,
     @SerialName("lockscreen_public") val lockscreenPublic: Boolean? = null,
     @SerialName("sdk_version") val sdkVersion: String? = null,
@@ -70,6 +71,13 @@ internal data class SDKUpdateDeviceRequest(
 internal data class SDKPullResponse(
     @SerialName("messages") val messages: List<MyPushMessage> = emptyList(),
     @SerialName("latest_seq") val latestSeq: Long = 0L,
+    @SerialName("has_more") val hasMore: Boolean? = null,
+)
+
+@Serializable
+internal data class APIErrorResponse(
+    @SerialName("code") val code: String = "",
+    @SerialName("message") val message: String = "",
 )
 
 @Serializable

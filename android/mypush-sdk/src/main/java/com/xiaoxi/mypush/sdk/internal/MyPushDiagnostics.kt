@@ -8,6 +8,7 @@ import android.os.Build
 import android.os.PowerManager
 import androidx.core.app.NotificationManagerCompat
 import androidx.core.content.ContextCompat
+import com.xiaoxi.mypush.sdk.MyPush
 
 /**
  * Inspects Android 14/15 + Chinese OEM lockscreen notification & background keep-alive readiness.
@@ -25,7 +26,8 @@ object MyPushDiagnostics {
             get() = notificationsEnabled && postNotificationPermissionGranted && batteryUnrestricted && lockscreenPublic
     }
 
-    fun check(context: Context): Report {
+    @JvmOverloads
+    fun check(context: Context, channelId: String? = null): Report {
         val ctx = context.applicationContext
         val notificationsEnabled = runCatching {
             NotificationManagerCompat.from(ctx).areNotificationsEnabled()
@@ -45,14 +47,22 @@ object MyPushDiagnostics {
             pm?.isIgnoringBatteryOptimizations(ctx.packageName) ?: false
         }.getOrDefault(false)
 
+        val targetChannelId = channelId?.takeIf { it.isNotBlank() }
+            ?: MyPush.config?.defaultChannelId?.takeIf { it.isNotBlank() }
+            ?: runCatching { DeviceStore(SharedPrefsKeyValueStore(ctx)).loadConfig()?.defaultChannelId }
+                .getOrNull()
+                ?.takeIf { it.isNotBlank() }
+            ?: NotificationRenderer.CHANNEL_DEFAULT
+
         var lockscreenPublic = true
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val nm = ctx.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
-            val ch = nm?.getNotificationChannel(NotificationRenderer.CHANNEL_DEFAULT)
-            if (ch != null) {
-                lockscreenPublic = ch.importance >= NotificationManager.IMPORTANCE_DEFAULT &&
-                    ch.lockscreenVisibility != Notification.VISIBILITY_SECRET
-            }
+            val ch = nm?.getNotificationChannel(targetChannelId)
+            lockscreenPublic = isChannelLockscreenReady(
+                channelExists = ch != null,
+                importance = ch?.importance ?: NotificationManager.IMPORTANCE_NONE,
+                lockscreenVisibility = ch?.lockscreenVisibility ?: Notification.VISIBILITY_SECRET,
+            )
         }
 
         return Report(
@@ -62,5 +72,16 @@ object MyPushDiagnostics {
             lockscreenPublic = lockscreenPublic,
             manufacturer = Build.MANUFACTURER.orEmpty(),
         )
+    }
+
+    internal fun isChannelLockscreenReady(
+        channelExists: Boolean,
+        importance: Int,
+        lockscreenVisibility: Int,
+    ): Boolean {
+        if (!channelExists) return false
+        if (importance < NotificationManager.IMPORTANCE_DEFAULT) return false
+        return lockscreenVisibility != Notification.VISIBILITY_SECRET &&
+            lockscreenVisibility != Notification.VISIBILITY_PRIVATE
     }
 }

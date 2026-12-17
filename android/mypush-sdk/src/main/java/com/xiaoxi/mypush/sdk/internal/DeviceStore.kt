@@ -1,9 +1,13 @@
 package com.xiaoxi.mypush.sdk.internal
 
+import android.app.Activity
 import android.content.Context
 import android.content.SharedPreferences
 import com.xiaoxi.mypush.sdk.KeepAliveMode
 import com.xiaoxi.mypush.sdk.MyPushConfig
+import kotlinx.serialization.builtins.MapSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.Json
 import java.util.UUID
 
 /**
@@ -46,8 +50,8 @@ internal class SharedPrefsKeyValueStore(context: Context) : KeyValueStore {
 }
 
 /**
- * Persists SDK registration credentials, monotonic `lastSeq` watermark, config,
- * and a 24-hour LRU deduplication ring for incoming `eventId`s.
+ * Persists SDK registration credentials, monotonic `lastSeq` watermark, full [MyPushConfig],
+ * metadata sync state, and a JSON-encoded 24-hour LRU deduplication ring for incoming `eventId`s.
  */
 internal class DeviceStore(
     private val kv: KeyValueStore,
@@ -77,25 +81,42 @@ internal class DeviceStore(
 
     fun setTags(tags: List<String>) = kv.putString(KEY_TAGS, tags.joinToString(","))
 
+    fun isMetadataDirty(): Boolean = kv.getBoolean(KEY_METADATA_DIRTY, false)
+    fun setMetadataDirty(dirty: Boolean) = kv.putBoolean(KEY_METADATA_DIRTY, dirty)
+
     fun isServiceEnabled(): Boolean = kv.getBoolean(KEY_SERVICE_ENABLED, false)
     fun setServiceEnabled(enabled: Boolean) = kv.putBoolean(KEY_SERVICE_ENABLED, enabled)
 
     fun saveRegistration(deviceId: String, deviceToken: String, serverLastSeq: Long, heartbeatSec: Int) =
         synchronized(lock) {
+            val prevDeviceId = kv.getString(KEY_DEVICE_ID)
+            val deviceChanged = prevDeviceId.isNotBlank() && prevDeviceId != deviceId
+            val wasCleared = prevDeviceId.isBlank()
             kv.putString(KEY_DEVICE_ID, deviceId)
             kv.putString(KEY_DEVICE_TOKEN, deviceToken)
-            if (serverLastSeq > lastSeq()) {
-                kv.putLong(KEY_LAST_SEQ, serverLastSeq)
+            val safeServerSeq = serverLastSeq.coerceAtLeast(0L)
+            if (deviceChanged || wasCleared) {
+                kv.putLong(KEY_LAST_SEQ, safeServerSeq)
+            } else if (safeServerSeq > lastSeq()) {
+                kv.putLong(KEY_LAST_SEQ, safeServerSeq)
             }
             if (heartbeatSec >= 15) {
                 kv.putInt(KEY_HEARTBEAT_SEC, heartbeatSec)
             }
         }
 
-    fun clearRegistration() = synchronized(lock) {
-        kv.putString(KEY_DEVICE_ID, "")
+    /**
+     * Clears cached device authentication token (and optionally [deviceId]) while preserving
+     * persisted config and [getOrCreateInstallId] for 401 re-registration.
+     */
+    fun clearDeviceAuth(clearDeviceId: Boolean = false) = synchronized(lock) {
         kv.putString(KEY_DEVICE_TOKEN, "")
+        if (clearDeviceId) {
+            kv.putString(KEY_DEVICE_ID, "")
+        }
     }
+
+    fun clearRegistration() = clearDeviceAuth(clearDeviceId = true)
 
     fun updateLastSeq(seq: Long) = synchronized(lock) {
         if (seq > kv.getLong(KEY_LAST_SEQ, 0L)) {
@@ -106,8 +127,9 @@ internal class DeviceStore(
     fun saveConfig(cfg: MyPushConfig) = synchronized(lock) {
         val prevApp = kv.getString(KEY_CFG_APP_ID)
         val prevUrl = kv.getString(KEY_CFG_SERVER_URL)
+        val prevKey = kv.getString(KEY_CFG_CLIENT_KEY)
         val newUrl = cfg.normalizedServerUrl()
-        if (prevApp.isNotBlank() && (prevApp != cfg.appId || prevUrl != newUrl)) {
+        if (prevApp.isNotBlank() && (prevApp != cfg.appId || prevUrl != newUrl || prevKey != cfg.clientKey)) {
             clearRegistration()
             kv.putLong(KEY_LAST_SEQ, 0L)
         }
@@ -119,6 +141,15 @@ internal class DeviceStore(
         kv.putLong(KEY_CFG_WM_MIN, cfg.workManagerFallbackMinutes)
         kv.putString(KEY_CFG_FG_TITLE, cfg.foregroundNotificationTitle)
         kv.putString(KEY_CFG_FG_TEXT, cfg.foregroundNotificationText)
+        kv.putString(KEY_CFG_DEFAULT_CHANNEL_ID, cfg.defaultChannelId)
+        kv.putString(KEY_CFG_DEFAULT_CHANNEL_NAME, cfg.defaultChannelName)
+        kv.putString(KEY_CFG_URGENT_CHANNEL_ID, cfg.urgentChannelId)
+        kv.putString(KEY_CFG_URGENT_CHANNEL_NAME, cfg.urgentChannelName)
+        kv.putString(KEY_CFG_NORMAL_CHANNEL_ID, cfg.normalChannelId)
+        kv.putString(KEY_CFG_NORMAL_CHANNEL_NAME, cfg.normalChannelName)
+        kv.putInt(KEY_CFG_NOTIFICATION_ICON_RES, cfg.notificationIconRes)
+        kv.putString(KEY_CFG_DEEP_LINK_ACTIVITY, cfg.deepLinkActivityClass?.name.orEmpty())
+        kv.putBoolean(KEY_CFG_AUTO_SHOW_NOTIFICATION, cfg.autoShowNotification)
     }
 
     fun loadConfig(): MyPushConfig? = synchronized(lock) {
@@ -126,8 +157,23 @@ internal class DeviceStore(
         val appId = kv.getString(KEY_CFG_APP_ID)
         val clientKey = kv.getString(KEY_CFG_CLIENT_KEY)
         if (url.isBlank() || appId.isBlank() || clientKey.isBlank()) return null
-        val mode = runCatching { KeepAliveMode.valueOf(kv.getString(KEY_CFG_KEEP_ALIVE, KeepAliveMode.REMOTE_MESSAGING_FGS.name)) }
-            .getOrDefault(KeepAliveMode.REMOTE_MESSAGING_FGS)
+        val mode = runCatching {
+            KeepAliveMode.valueOf(kv.getString(KEY_CFG_KEEP_ALIVE, KeepAliveMode.REMOTE_MESSAGING_FGS.name))
+        }.getOrDefault(KeepAliveMode.REMOTE_MESSAGING_FGS)
+        val deepLinkClassName = kv.getString(KEY_CFG_DEEP_LINK_ACTIVITY)
+        @Suppress("UNCHECKED_CAST")
+        val deepLinkActivityClass: Class<out Activity>? = if (deepLinkClassName.isNotBlank()) {
+            runCatching {
+                val clazz = Class.forName(deepLinkClassName)
+                if (Activity::class.java.isAssignableFrom(clazz)) {
+                    clazz as Class<out Activity>
+                } else {
+                    null
+                }
+            }.getOrNull()
+        } else {
+            null
+        }
         MyPushConfig(
             serverUrl = url,
             appId = appId,
@@ -137,21 +183,78 @@ internal class DeviceStore(
             workManagerFallbackMinutes = kv.getLong(KEY_CFG_WM_MIN, 15L),
             foregroundNotificationTitle = kv.getString(KEY_CFG_FG_TITLE, "推送服务运行中"),
             foregroundNotificationText = kv.getString(KEY_CFG_FG_TEXT, "保持实时消息连接，确保锁屏及时送达"),
+            defaultChannelId = kv.getString(KEY_CFG_DEFAULT_CHANNEL_ID, "mypush_messages_high"),
+            defaultChannelName = kv.getString(KEY_CFG_DEFAULT_CHANNEL_NAME, "消息通知"),
+            urgentChannelId = kv.getString(KEY_CFG_URGENT_CHANNEL_ID, "mypush_messages_urgent"),
+            urgentChannelName = kv.getString(KEY_CFG_URGENT_CHANNEL_NAME, "紧急提醒"),
+            notificationIconRes = kv.getInt(KEY_CFG_NOTIFICATION_ICON_RES, 0),
+            deepLinkActivityClass = deepLinkActivityClass,
+            autoShowNotification = kv.getBoolean(KEY_CFG_AUTO_SHOW_NOTIFICATION, true),
+            normalChannelId = kv.getString(KEY_CFG_NORMAL_CHANNEL_ID, "mypush_messages_normal"),
+            normalChannelName = kv.getString(KEY_CFG_NORMAL_CHANNEL_NAME, "普通通知"),
         )
     }
 
     /**
-     * Records [eventId] in a bounded 24-hour dedup ring.
+     * Records [eventId] in a JSON-backed bounded 24-hour dedup ring (up to 1,000 entries).
+     * Prunes expired (>24h) entries on read/write and supports arbitrary characters including `;`.
      * Returns `true` if this is a brand-new event (should notify), or `false` if duplicate.
      */
     fun markEventSeenIfNew(eventId: String): Boolean = synchronized(lock) {
         val clean = eventId.trim()
         if (clean.isEmpty()) return true
         val now = nowMs()
+        val (entries, needsPersist) = loadPrunedDedupEntries(now)
+        if (entries.containsKey(clean)) {
+            if (needsPersist) {
+                persistDedupEntries(entries)
+            }
+            return false
+        }
+        entries[clean] = now
+        while (entries.size > MAX_DEDUP_ENTRIES) {
+            val oldestKey = entries.entries.minByOrNull { it.value }?.key ?: break
+            entries.remove(oldestKey)
+        }
+        persistDedupEntries(entries)
+        true
+    }
+
+    internal fun dedupEntryCount(): Int = synchronized(lock) {
+        val now = nowMs()
+        val (entries, needsPersist) = loadPrunedDedupEntries(now)
+        if (needsPersist) {
+            persistDedupEntries(entries)
+        }
+        entries.size
+    }
+
+    private fun loadPrunedDedupEntries(now: Long): Pair<LinkedHashMap<String, Long>, Boolean> {
         val cutoff = now - DEDUP_WINDOW_MS
         val raw = kv.getString(KEY_DEDUP_RING)
         val entries = LinkedHashMap<String, Long>()
-        if (raw.isNotBlank()) {
+        if (raw.isBlank()) {
+            return entries to false
+        }
+        var dirty = false
+        val trimmed = raw.trimStart()
+        if (trimmed.startsWith("{")) {
+            val decoded = runCatching {
+                DEDUP_JSON.decodeFromString(DEDUP_MAP_SERIALIZER, raw)
+            }.getOrNull()
+            if (decoded == null) {
+                return entries to true
+            }
+            for ((id, ts) in decoded) {
+                if (ts >= cutoff) {
+                    entries[id] = ts
+                } else {
+                    dirty = true
+                }
+            }
+        } else {
+            // Migrate legacy ';'-delimited ring into clean JSON format on read
+            dirty = true
             for (part in raw.split(';')) {
                 val sep = part.lastIndexOf(':')
                 if (sep <= 0) continue
@@ -162,22 +265,19 @@ internal class DeviceStore(
                 }
             }
         }
-        if (entries.containsKey(clean)) {
-            return false
-        }
-        entries[clean] = now
-        while (entries.size > MAX_DEDUP_ENTRIES) {
-            val oldest = entries.keys.first()
-            entries.remove(oldest)
-        }
-        val encoded = entries.entries.joinToString(";") { "${it.key}:${it.value}" }
+        return entries to dirty
+    }
+
+    private fun persistDedupEntries(entries: Map<String, Long>) {
+        val encoded = DEDUP_JSON.encodeToString(DEDUP_MAP_SERIALIZER, entries)
         kv.putString(KEY_DEDUP_RING, encoded)
-        true
     }
 
     companion object {
         private const val DEDUP_WINDOW_MS = 24L * 60L * 60L * 1000L
-        private const val MAX_DEDUP_ENTRIES = 200
+        internal const val MAX_DEDUP_ENTRIES = 1_000
+        private val DEDUP_JSON = Json { ignoreUnknownKeys = true }
+        private val DEDUP_MAP_SERIALIZER = MapSerializer(String.serializer(), Long.serializer())
 
         private const val KEY_INSTALL_ID = "install_id"
         private const val KEY_DEVICE_ID = "device_id"
@@ -186,6 +286,7 @@ internal class DeviceStore(
         private const val KEY_HEARTBEAT_SEC = "heartbeat_sec"
         private const val KEY_ALIAS = "alias"
         private const val KEY_TAGS = "tags"
+        private const val KEY_METADATA_DIRTY = "metadata_dirty"
         private const val KEY_SERVICE_ENABLED = "service_enabled"
         private const val KEY_DEDUP_RING = "dedup_ring"
 
@@ -197,5 +298,14 @@ internal class DeviceStore(
         private const val KEY_CFG_WM_MIN = "cfg_wm_min"
         private const val KEY_CFG_FG_TITLE = "cfg_fg_title"
         private const val KEY_CFG_FG_TEXT = "cfg_fg_text"
+        private const val KEY_CFG_DEFAULT_CHANNEL_ID = "cfg_default_channel_id"
+        private const val KEY_CFG_DEFAULT_CHANNEL_NAME = "cfg_default_channel_name"
+        private const val KEY_CFG_URGENT_CHANNEL_ID = "cfg_urgent_channel_id"
+        private const val KEY_CFG_URGENT_CHANNEL_NAME = "cfg_urgent_channel_name"
+        private const val KEY_CFG_NORMAL_CHANNEL_ID = "cfg_normal_channel_id"
+        private const val KEY_CFG_NORMAL_CHANNEL_NAME = "cfg_normal_channel_name"
+        private const val KEY_CFG_NOTIFICATION_ICON_RES = "cfg_notification_icon_res"
+        private const val KEY_CFG_DEEP_LINK_ACTIVITY = "cfg_deep_link_activity"
+        private const val KEY_CFG_AUTO_SHOW_NOTIFICATION = "cfg_auto_show_notification"
     }
 }

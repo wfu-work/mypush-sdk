@@ -1,5 +1,6 @@
 package com.xiaoxi.mypush.sdk.internal
 
+import com.xiaoxi.mypush.sdk.APIErrorResponse
 import com.xiaoxi.mypush.sdk.SDKAckRequest
 import com.xiaoxi.mypush.sdk.SDKPullResponse
 import com.xiaoxi.mypush.sdk.SDKRegisterRequest
@@ -17,6 +18,29 @@ import java.io.IOException
 import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
+
+internal class PushApiException(
+    val statusCode: Int,
+    val errorCode: String = "",
+    val apiMessage: String = "",
+    val rawBody: String = "",
+) : IOException(
+    buildString {
+        append("HTTP ").append(statusCode)
+        if (errorCode.isNotBlank()) append(" [").append(errorCode).append(']')
+        val detail = apiMessage.ifBlank { rawBody }
+        if (detail.isNotBlank()) append(": ").append(detail)
+    },
+) {
+    val isUnauthorized: Boolean
+        get() = statusCode == 401
+
+    val isDeviceRevoked: Boolean
+        get() = statusCode == 403 && errorCode.equals("device_revoked", ignoreCase = true)
+
+    val isForbidden: Boolean
+        get() = statusCode == 403
+}
 
 internal class PushApiClient(
     baseUrl: String,
@@ -44,11 +68,14 @@ internal class PushApiClient(
         lockscreenPublic: Boolean = true,
         timestampSec: Long = System.currentTimeMillis() / 1000L,
     ): SDKRegisterResponse = withContext(Dispatchers.IO) {
-        val signature = signRegister(clientKey, appId, installId, timestampSec)
+        val cleanAppId = appId.trim()
+        val cleanClientKey = clientKey.trim()
+        val cleanInstallId = installId.trim()
+        val signature = signRegister(cleanClientKey, cleanAppId, cleanInstallId, timestampSec)
         val bodyObj = SDKRegisterRequest(
-            appId = appId,
-            clientKey = clientKey,
-            installId = installId,
+            appId = cleanAppId,
+            clientKey = cleanClientKey,
+            installId = cleanInstallId,
             timestamp = timestampSec,
             signature = signature,
             alias = alias,
@@ -77,8 +104,9 @@ internal class PushApiClient(
             .patch(payload.toRequestBody(JSON_MEDIA))
             .build()
         httpClient.newCall(httpReq).execute().use { resp ->
+            val raw = resp.body.string()
             if (!resp.isSuccessful) {
-                throw IOException("updateDevice failed: HTTP ${resp.code}")
+                throw parseApiError(resp.code, raw, json)
             }
         }
     }
@@ -101,8 +129,9 @@ internal class PushApiClient(
             .post(payload.toRequestBody(JSON_MEDIA))
             .build()
         httpClient.newCall(req).execute().use { resp ->
+            val raw = resp.body.string()
             if (!resp.isSuccessful) {
-                throw IOException("ack failed: HTTP ${resp.code}")
+                throw parseApiError(resp.code, raw, json)
             }
         }
     }
@@ -121,9 +150,9 @@ internal class PushApiClient(
 
     private inline fun <reified T> executeJson(req: Request): T {
         httpClient.newCall(req).execute().use { resp ->
-            val raw = resp.body?.string().orEmpty()
+            val raw = resp.body.string()
             if (!resp.isSuccessful) {
-                throw IOException("HTTP ${resp.code}: $raw")
+                throw parseApiError(resp.code, raw, json)
             }
             return json.decodeFromString(raw)
         }
@@ -131,21 +160,38 @@ internal class PushApiClient(
 
     companion object {
         private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
+        private val ERROR_JSON = Json { ignoreUnknownKeys = true }
 
         fun defaultOkHttpClient(): OkHttpClient = OkHttpClient.Builder()
             .connectTimeout(15, TimeUnit.SECONDS)
             .readTimeout(0, TimeUnit.SECONDS) // Required for persistent WebSocket
             .writeTimeout(15, TimeUnit.SECONDS)
+            .pingInterval(45, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
             .build()
 
+        internal fun parseApiError(
+            statusCode: Int,
+            rawBody: String,
+            codec: Json = ERROR_JSON,
+        ): PushApiException {
+            val parsed = runCatching { codec.decodeFromString<APIErrorResponse>(rawBody) }.getOrNull()
+            return PushApiException(
+                statusCode = statusCode,
+                errorCode = parsed?.code.orEmpty(),
+                apiMessage = parsed?.message.orEmpty(),
+                rawBody = rawBody,
+            )
+        }
+
         /**
-         * Matches server `auth.SignSDKRegister`:
-         * `HMAC-SHA256(clientKey, "$appId\n$installId\n$timestampSec")` encoded as lowercase hex.
+         * Matches server `auth.SignSDKRegister` + `handlers_sdk.go` trimming:
+         * `HMAC-SHA256(clientKey.trim(), "${appId.trim()}\n${installId.trim()}\n$timestampSec")` encoded as lowercase hex.
          */
         fun signRegister(clientKey: String, appId: String, installId: String, timestampSec: Long): String {
+            val cleanKey = clientKey.trim()
             val mac = Mac.getInstance("HmacSHA256")
-            mac.init(SecretKeySpec(clientKey.toByteArray(Charsets.UTF_8), "HmacSHA256"))
+            mac.init(SecretKeySpec(cleanKey.toByteArray(Charsets.UTF_8), "HmacSHA256"))
             val message = "${appId.trim()}\n${installId.trim()}\n$timestampSec"
             val digest = mac.doFinal(message.toByteArray(Charsets.UTF_8))
             val sb = StringBuilder(digest.size * 2)
