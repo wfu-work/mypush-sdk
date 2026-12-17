@@ -1,0 +1,36 @@
+{
+  "name": "@xiaoxi/mypush-sdk",
+  "version": "0.1.0",
+  "description": "Zero-dependency Node.js / TypeScript server SDK for MyPush self-hosted push notification center",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.mjs"
+    }
+  },
+  "files": [
+    "index.mjs",
+    "index.d.ts"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/wfu-work/mypush-sdk.git",
+    "directory": "node"
+  },
+  "homepage": "https://github.com/wfu-work/mypush-sdk#readme",
+  "keywords": [
+    "mypush",
+    "push-notification",
+    "self-hosted",
+    "webhook"
+  ],
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/client.test.mjs"
+  }
+}

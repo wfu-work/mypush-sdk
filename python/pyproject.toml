@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mypush-sdk"
+version = "0.1.0"
+description = "Zero-dependency Python server SDK for MyPush self-hosted push notification center"
+requires-python = ">=3.9"
+dependencies = []
+
+[project.urls]
+Homepage = "https://github.com/wfu-work/mypush-sdk"
+Repository = "https://github.com/wfu-work/mypush-sdk"
+
+[tool.setuptools.packages.find]
+include = ["mypush*"]

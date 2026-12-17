@@ -1,0 +1,400 @@
+<div align="center">
+
+# MyPush SDK
+
+**MyPush 私有统一推送中心官方多语言 SDK 集合**
+
+零 GMS 依赖的 Android 锁屏必达推送 SDK，以及零第三方依赖的 Go / Node.js / Python 业务服务端推送 SDK。
+
+[![Android](https://img.shields.io/badge/Android-minSdk%2026%2B%20%7C%20Zero--GMS-3DDC84?logo=android&logoColor=white)](#android-sdk)
+[![Go](https://img.shields.io/badge/Go-1.24%2B%20%7C%20Zero--Deps-00ADD8?logo=go&logoColor=white)](#go-sdk)
+[![Node.js](https://img.shields.io/badge/Node.js-18%2B%20%7C%20ESM%20%2B%20TS-339933?logo=node.js&logoColor=white)](#nodejs--typescript-sdk)
+[![Python](https://img.shields.io/badge/Python-3.9%2B%20%7C%20Zero--Deps-3776AB?logo=python&logoColor=white)](#python-sdk)
+
+[服务端主仓库 (mypush)](https://github.com/wfu-work/mypush) · [快速开始](#-快速开始) · [安全模型](#-双凭据安全模型) · [远程发布](#-构建测试与发布)
+
+</div>
+
+---
+
+## ✨ 核心特性
+
+- **零 GMS、免第三方 App 的 Android 推送**：无需 Google Play 服务，也无需用户安装 ntfy 等第三方客户端，内置于业务 App 即可独立收发推送。
+- **锁屏必达与零丢包闭环**：基于 Android 14/15 `FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING` 持久 WebSocket 长连接 + 服务端离线信箱 `seq` 续传 + WorkManager 定时补拉 + 24 小时 `event_id` 幂等去重。
+- **国产 ROM 保活引导助手**：内置 `MyPushOemHelper` 与 `MyPushDiagnostics`，一键检测通知权限、电池优化与锁屏可见性，适配 vivo OriginOS / iQOO、小米 HyperOS / MIUI、华为 HarmonyOS / EMUI、OPPO / 一加 ColorOS。
+- **三套零第三方依赖服务端 SDK**：Go、Node.js (ESM + TypeScript 类型定义)、Python 均仅使用语言标准库实现，体积轻量，即插即用。
+- **严格双凭据权限隔离**：移动端与服务端密钥分离，避免业务发信密钥随 APK 泄露。
+
+---
+
+## 📦 SDK 矩阵与目录结构
+
+```text
+mypush-sdk/
+├── android/                  # Android 客户端 SDK + 真机验证 Demo App
+│   ├── mypush-sdk/           # com.xiaoxi.mypush:mypush-sdk (AAR 库)
+│   └── sample-app/           # 独立锁屏推送真机测试示例工程
+├── go/                       # Go 服务端 SDK (github.com/wfu-work/mypush-sdk/go/mypush)
+├── node/                     # Node.js / TypeScript 服务端 SDK (@xiaoxi/mypush-sdk)
+├── python/                   # Python 服务端 SDK (mypush-sdk)
+└── Makefile                  # 统一测试、示例构建与 Android 远程发布命令
+```
+
+| 目录 | 平台 / 语言 | 角色 | 凭据 | 外部依赖 | 坐标 / 包名 |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| [`android/mypush-sdk`](./android/mypush-sdk) | Android / Kotlin (`minSdk 26+`) | 终端接收与锁屏通知 | `appId` + `clientKey` | OkHttp / WorkManager / Serialization | `com.xiaoxi.mypush:mypush-sdk` |
+| [`go/`](./go) | Go `1.24+` | 业务服务端推送 | `appId` + `appSecret` | **0 第三方依赖** | `github.com/wfu-work/mypush-sdk/go/mypush` |
+| [`node/`](./node) | Node.js `18+` (ESM + TS) | 业务服务端推送 & Webhook 验签 | `appId` + `appSecret` | **0 第三方依赖** | `@xiaoxi/mypush-sdk` |
+| [`python/`](./python) | Python `3.9+` | 业务服务端推送 & Webhook 验签 | `appId` + `appSecret` | **0 第三方依赖** | `mypush-sdk` |
+
+---
+
+## 🔐 双凭据安全模型
+
+在 [MyPush 控制台](https://github.com/wfu-work/mypush)「应用管理」中新建应用后，可获取以下三项凭据：
+
+> [!IMPORTANT]
+> - **`appId` + `clientKey` (`mpc_...`)**：**仅用于 Android 客户端 SDK**，用于设备 HMAC-SHA256 防重放握手注册与订阅消息，**没有发送推送权限**。
+> - **`appId` + `appSecret` (`mps_...`)**：**仅用于业务服务端 SDK**，用于调用 `/api/v1/push` 发送消息。**切勿将 `appSecret` 硬编码或打包进 Android APK / 前端代码中。**
+
+---
+
+## 🚀 快速开始
+
+### Android SDK
+
+#### 1. 添加 Gradle 依赖
+
+**方式 A：通过 GitHub Pages 公共 Maven 在线安装（推荐，免 Token）**
+
+在宿主工程 `settings.gradle.kts` 中添加仓库：
+
+```kotlin
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+        maven("https://wfu-work.github.io/mypush-sdk/maven")
+    }
+}
+```
+
+然后在 `app/build.gradle.kts` 中引入依赖：
+
+```kotlin
+dependencies {
+    implementation("com.xiaoxi.mypush:mypush-sdk:0.1.0")
+}
+```
+
+<details>
+<summary>方式 B：GitHub Packages 或本地 Maven Local 安装</summary>
+
+1. **GitHub Packages**（需配置只读 `read:packages` Token 于 `~/.gradle/gradle.properties` 的 `gpr.user` / `gpr.key`）：
+   ```kotlin
+   maven {
+       url = uri("https://maven.pkg.github.com/wfu-work/mypush-sdk")
+       credentials {
+           username = providers.gradleProperty("gpr.user").orElse(providers.environmentVariable("GITHUB_ACTOR")).orNull
+           password = providers.gradleProperty("gpr.key").orElse(providers.environmentVariable("GITHUB_TOKEN")).orNull
+       }
+   }
+   ```
+2. **本地 Maven Local 联调**：在本仓库执行 `make publish-android-local` 发布至 `~/.m2`，宿主工程 `settings.gradle.kts` 添加 `mavenLocal()` 即可。
+
+</details>
+
+#### 2. 在 `Application.onCreate()` 中初始化并启动
+
+```kotlin
+import android.app.Application
+import com.xiaoxi.mypush.sdk.ConnectionState
+import com.xiaoxi.mypush.sdk.KeepAliveMode
+import com.xiaoxi.mypush.sdk.MyPush
+import com.xiaoxi.mypush.sdk.MyPushConfig
+import com.xiaoxi.mypush.sdk.MyPushListener
+import com.xiaoxi.mypush.sdk.MyPushMessage
+
+class MyApplication : Application() {
+    override fun onCreate() {
+        super.onCreate()
+
+        MyPush.init(
+            context = this,
+            config = MyPushConfig(
+                serverUrl = "https://push.example.com",
+                appId = "app_xxxx",
+                clientKey = "mpc_xxxx", // 仅客户端订阅密钥，严禁填入 appSecret
+                keepAliveMode = KeepAliveMode.REMOTE_MESSAGING_FGS,
+                autoStartOnBoot = true,
+                workManagerFallbackMinutes = 15L,
+                deepLinkActivityClass = MainActivity::class.java,
+            ),
+            listener = object : MyPushListener {
+                override fun onMessageReceived(message: MyPushMessage): Boolean {
+                    // 返回 false 表示交由 SDK 自动弹出 IMPORTANCE_HIGH + VISIBILITY_PUBLIC 锁屏通知
+                    // 若前台页面已自行消费该消息，可返回 true 抑制系统通知栏弹窗
+                    return false
+                }
+
+                override fun onNotificationClicked(message: MyPushMessage) {
+                    // 处理通知点击与 message.deepLink 路由跳转
+                }
+
+                override fun onConnectionStateChanged(state: ConnectionState) {
+                    // 监听 DISCONNECTED / CONNECTING / CONNECTED 状态
+                }
+
+                override fun onRegistered(deviceId: String) {
+                    // 设备首次完成 HMAC 注册后回调单设备 ID
+                }
+            },
+        )
+
+        MyPush.bindAlias("admin")
+        MyPush.setTags(listOf("prod", "android"))
+        MyPush.start()
+    }
+}
+```
+
+#### 3. 处理通知点击与国产 ROM 保活引导
+
+```kotlin
+import android.content.Intent
+import com.xiaoxi.mypush.sdk.MyPush
+import com.xiaoxi.mypush.sdk.internal.MyPushOemHelper
+
+// 在目标 Activity 的 onCreate / onNewIntent 中解析通知点击 Intent
+MyPush.handleIntent(intent)
+
+// 检测通知权限、电池无限制与锁屏公开状态，引导用户一键设置
+val report = MyPush.diagnose(context)
+if (!report.batteryUnrestricted) {
+    MyPushOemHelper.openBatteryOptimizationSettings(activity)
+}
+if (!report.notificationsEnabled || !report.lockscreenPublic) {
+    MyPushOemHelper.openNotificationSettings(activity)
+}
+// 跳转 vivo OriginOS / 小米 / 华为 / OPPO 后台高耗电与自启动白名单页
+MyPushOemHelper.openOemAutoStartSettings(activity)
+```
+
+<details>
+<summary>查看 <code>MyPushConfig</code> 全部配置项</summary>
+
+| 参数 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `serverUrl` | `String` | 必填 | MyPush 服务端地址（`http://` 或 `https://`） |
+| `appId` | `String` | 必填 | 应用唯一标识 |
+| `clientKey` | `String` | 必填 | 客户端专用订阅密钥（`mpc_...`） |
+| `keepAliveMode` | `KeepAliveMode` | `REMOTE_MESSAGING_FGS` | `REMOTE_MESSAGING_FGS`（长连前台服务 + 补拉）或 `PULL_ONLY`（仅定时补拉） |
+| `autoStartOnBoot` | `Boolean` | `true` | 开机广播自动恢复长连与补拉任务 |
+| `workManagerFallbackMinutes` | `Long` | `15L` | WorkManager 兜底补拉周期（`0` 表示关闭，开启时 `>= 15` 分钟） |
+| `foregroundNotificationTitle` | `String` | `"推送服务运行中"` | 常驻前台服务通知标题 |
+| `foregroundNotificationText` | `String` | `"保持实时消息连接，确保锁屏及时送达"` | 常驻前台服务通知正文 |
+| `notificationIconRes` | `Int` | `0` | 通知小图标资源 ID（为 `0` 时使用内置默认图标） |
+| `deepLinkActivityClass` | `Class<out Activity>?` | `null` | 点击通知后唤起的 Activity |
+| `autoShowNotification` | `Boolean` | `true` | 收到消息后是否自动弹出系统通知 |
+
+</details>
+
+---
+
+### Go SDK
+
+#### 安装
+
+```bash
+go get github.com/wfu-work/mypush-sdk/go/mypush@latest
+```
+
+> [!TIP]
+> 本仓库使用子模块 `go/go.mod`，发布 Git 标签时请使用 `go/v0.1.0` 格式以便 `go get` 精确解析版本。
+
+#### 使用示例
+
+```go
+package main
+
+import (
+	"context"
+	"log"
+	"time"
+
+	"github.com/wfu-work/mypush-sdk/go/mypush"
+)
+
+func main() {
+	cli := mypush.NewClient(
+		"https://push.example.com",
+		"app_xxxx",
+		"mps_xxxx", // 服务端专用 AppSecret
+		mypush.WithTimeout(10*time.Second),
+	)
+
+	// 1. 按别名发送推送
+	resp, err := cli.PushToAlias(
+		context.Background(),
+		"admin",
+		"构建任务已完成",
+		"全部单元测试已通过，点击查看构建详情",
+		mypush.PriorityHigh,
+		"myapp://builds/latest",
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("msg_id=%s online=%d queued=%d", resp.MsgID, resp.OnlineSent, resp.QueuedCount)
+
+	// 2. 使用服务端消息模板发送（支持 {{var}} 变量渲染与锁屏脱敏）
+	_, err = cli.PushTemplate(
+		context.Background(),
+		"approval_req",
+		map[string]string{"agent": "CI", "id": "42"},
+		mypush.Target{Aliases: []string{"admin"}},
+	)
+	if err != nil {
+		log.Fatal(err)
+	}
+}
+```
+
+---
+
+### Node.js / TypeScript SDK
+
+要求 Node.js `>= 18`（原生 ESM + 完整 `.d.ts` 类型声明，零第三方依赖）。
+
+#### 安装
+
+```bash
+# 直接引用本地或 Git 仓库，或发布至 npm / GitHub Packages 后安装
+npm install @xiaoxi/mypush-sdk
+```
+
+#### 使用示例
+
+```ts
+import { MyPushClient, Priority, verifyWebhookSignature } from "@xiaoxi/mypush-sdk";
+
+const cli = new MyPushClient({
+  serverUrl: "https://push.example.com",
+  appId: "app_xxxx",
+  appSecret: "mps_xxxx",
+});
+
+// 按别名推送
+const resp = await cli.pushToAlias("admin", {
+  title: "服务发布完成",
+  body: "生产环境镜像已滚动升级完毕",
+  priority: Priority.HIGH,
+  deepLink: "myapp://deploy/latest",
+});
+console.log("msg_id:", resp.msg_id, "online:", resp.online_sent, "queued:", resp.queued_count);
+
+// 按服务端模板推送
+await cli.pushTemplate("session_done", { host: "MacAir" }, { tags: ["prod"] });
+
+// 可选：自定义 Webhook HMAC-SHA256 验签
+const ok = verifyWebhookSignature(
+  process.env.WEBHOOK_SECRET!,
+  req.headers["x-mypush-timestamp"] as string,
+  rawBody,
+  req.headers["x-mypush-signature"] as string,
+);
+```
+
+---
+
+### Python SDK
+
+要求 Python `>= 3.9`（仅使用标准库 `urllib` / `hmac` / `dataclasses`，零第三方依赖）。
+
+#### 安装
+
+```bash
+# 直接通过 Git 子目录在线安装
+pip install "git+https://github.com/wfu-work/mypush-sdk.git#subdirectory=python"
+
+# 或本地可编辑安装
+pip install -e ./python
+```
+
+#### 使用示例
+
+```python
+from mypush import MyPushClient, Priority, PushTarget, verify_webhook_signature
+
+cli = MyPushClient(
+    server_url="https://push.example.com",
+    app_id="app_xxxx",
+    app_secret="mps_xxxx",
+)
+
+# 按别名推送
+resp = cli.push_to_alias(
+    alias="admin",
+    title="训练任务已完成",
+    body="模型评估指标已达标，点击查看报告",
+    priority=Priority.HIGH,
+    deep_link="myapp://jobs/latest",
+)
+print(f"msg_id={resp.msg_id} online={resp.online_sent} queued={resp.queued_count}")
+
+# 按服务端模板推送
+cli.push_template(
+    template_code="job_done",
+    vars={"job": "nightly-eval"},
+    target=PushTarget(aliases=["admin"]),
+)
+
+# 可选：自定义 Webhook HMAC-SHA256 验签
+ok = verify_webhook_signature(
+    secret="whsec_xxxx",
+    timestamp=headers["X-MyPush-Timestamp"],
+    raw_body=raw_body,
+    signature_header=headers["X-MyPush-Signature"],
+)
+```
+
+---
+
+## 🛠️ 构建、测试与发布
+
+仓库根目录提供了统一的 [`Makefile`](./Makefile)：
+
+```bash
+# 运行 Go / Node.js / Python 全部单元测试
+make gate
+
+# 运行 Android SDK 单元测试并打包 release AAR
+make test-android
+
+# 运行全部 4 套 SDK 测试（Go + Node + Python + Android）
+make test-all
+
+# 构建独立 Android Demo App（用于真机锁屏推送与保活实测）
+make build-sample
+
+# 一键编译并发布 Android SDK 至 GitHub Pages 免 Token 公共 Maven（gh-pages 分支）
+make publish-android-pages SDK_VERSION=0.1.0
+
+# 发布 Android SDK 到本机 ~/.m2（Maven Local）
+make publish-android-local
+
+# 仅导出 Android SDK 静态 Maven 仓库至 android/mypush-sdk/build/maven-repo
+make publish-android-static
+
+# 发布 Android SDK 到 GitHub Packages（需配置 GITHUB_ACTOR 与 GITHUB_TOKEN，或推送 v* 标签由 Actions 自动发布）
+GITHUB_ACTOR=wfu-work GITHUB_TOKEN=ghp_xxx make publish-android-github SDK_VERSION=0.1.0
+```
+
+> [!TIP]
+> 也可以在 `~/.gradle/gradle.properties` 中持久化配置 `gpr.user=wfu-work` 与 `gpr.key=ghp_xxx`（需包含 `write:packages` / `read:packages` 权限），后续直接执行 `make publish-android-github` 即可发布。
+
+---
+
+## 🔗 相关项目
+
+- **[`wfu-work/mypush`](https://github.com/wfu-work/mypush)**：MyPush 私有统一推送中心服务端（零 CGO Go + SQLite WAL + WebSocket Hub）与双端管理控制台（macOS 原生桌面端 + 内嵌 WebGL2 控制台）。

@@ -1,0 +1,49 @@
+# Android & Gradle build outputs
+android/.gradle/
+android/.kotlin/
+android/build/
+android/mypush-sdk/build/
+android/sample-app/build/
+android/local.properties
+*.apk
+*.aar
+*.ap_
+*.dex
+*.keystore
+*.jks
+
+# Go test & build artifacts
+*.test
+*.out
+coverage.out
+
+# Node.js
+node/node_modules/
+npm-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+*.tgz
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.venv/
+venv/
+dist/
+build/
+
+# Secrets & local env
+.env
+.env.*
+
+# OS & IDE files
+.DS_Store
+._*
+Thumbs.db
+.idea/
+*.iml
+*.swp
+*.swo

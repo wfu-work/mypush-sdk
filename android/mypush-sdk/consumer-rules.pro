@@ -1,0 +1,2 @@
+-keep class com.xiaoxi.mypush.sdk.** { *; }
+-keepattributes *Annotation*, Signature
