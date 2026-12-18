@@ -4,24 +4,30 @@ android/.kotlin/
 android/build/
 android/mypush-sdk/build/
 android/sample-app/build/
-android/local.properties
+android/**/local.properties
+android/**/key.properties
+android/**/keystore.properties
 *.apk
+*.aab
 *.aar
 *.ap_
 *.dex
 *.keystore
 *.jks
+*.p12
+*.pfx
 
-# Go test & build artifacts
+# Test, coverage & profiling output
 *.test
 *.out
-coverage.out
+*.prof
+*.pprof
+coverage/
+coverage.html
 
 # Node.js
-node/node_modules/
-npm-debug.log*
-yarn-error.log*
-pnpm-debug.log*
+node_modules/
+*.tsbuildinfo
 *.tgz
 
 # Python
@@ -29,15 +35,31 @@ __pycache__/
 *.py[cod]
 *$py.class
 *.egg-info/
+*.whl
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.tox/
+.coverage
+.coverage.*
+htmlcov/
 .venv/
 venv/
 dist/
 build/
 
-# Secrets & local env
+# Local logs, publishing credentials & environment
+*.log
+*.log.[0-9]*
+npm-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+.npmrc
+.pypirc
 .env
 .env.*
+!.env.example
+!.env.sample
 
 # OS & IDE files
 .DS_Store

@@ -26,7 +26,7 @@ import kotlin.random.Random
 /**
  * Persistent WebSocket transport with:
  * - Generation-guarded connection state machine (eliminating `newWebSocket` callback races)
- * - Automatic HMAC registration & `since_seq` replay on connect
+ * - Automatic HMAC registration and replay of unacknowledged messages on connect
  * - Immediate `{"type":"ack"}` frame reply for every incoming push frame (isolated from host callback errors)
  * - Adaptive application-level ping/pong heartbeat + idle/pong watchdog + OkHttp transport pingInterval
  * - Jittered (±25%) exponential backoff reconnect (2s -> 60s) and immediate network-change reconnect
@@ -169,7 +169,7 @@ internal class WebSocketTransport(
             val wsClient = apiClient.httpClient.newBuilder()
                 .pingInterval(pingSec, TimeUnit.SECONDS)
                 .build()
-            val req = apiClient.buildWebSocketRequest(token, store.lastSeq())
+            val req = apiClient.buildWebSocketRequest(token, sinceSeq = 0L)
             val listener = createListener(gen)
 
             val created = runCatching { webSocketFactory(wsClient, req, listener) }.getOrElse {
@@ -240,26 +240,19 @@ internal class WebSocketTransport(
                 }
                 "push" -> {
                     val payload = frame.payload ?: return
-                    val effective = if (payload.seq <= 0L && frame.seq > 0L) {
-                        payload.copy(seq = frame.seq)
-                    } else {
-                        payload
-                    }
-                    // Isolate host callback exceptions so the WS reader never crashes or skips server ACK
-                    val deliveryResult = runCatching { onMessage(effective) }
-                    if (deliveryResult.isFailure) {
-                        // Host callback failed; proceed to acknowledge delivery frame cleanly
-                    }
-                    val ackFrame = WSFrame(
-                        type = "ack",
-                        seq = effective.seq,
-                        msgId = effective.msgId.ifBlank { frame.msgId },
-                        ts = nowMs(),
+                    val effective = payload.copy(
+                        seq = payload.seq.takeIf { it > 0L } ?: frame.seq,
+                        msgId = payload.msgId.ifBlank { frame.msgId },
                     )
-                    val ackResult = runCatching {
+                    if (effective.msgId.isBlank()) return
+                    // ACK denotes SDK receipt, independently of notification permission.
+                    runCatching { onMessage(effective) }.getOrElse { }
+                    // v0.1 interprets a nonzero frame seq as a cumulative ACK.
+                    val ackFrame = WSFrame(type = "ack", msgId = effective.msgId, ts = nowMs())
+                    val queued = runCatching {
                         webSocket.send(apiClient.json.encodeToString(ackFrame))
-                    }
-                    if (ackResult.isFailure) return
+                    }.getOrDefault(false)
+                    if (!queued) webSocket.cancel()
                 }
             }
         }

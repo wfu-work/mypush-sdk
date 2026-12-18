@@ -7,7 +7,7 @@ plugins {
 val sdkVersion = (findProperty("mypushVersion") as String?)
     ?.takeIf { it.isNotBlank() }
     ?: System.getenv("MYPUSH_SDK_VERSION")?.takeIf { it.isNotBlank() }
-    ?: "0.1.0"
+    ?: "0.4.0"
 
 group = "com.xiaoxi.mypush"
 version = sdkVersion

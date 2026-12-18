@@ -52,6 +52,7 @@ object MyPush {
     private val configVersionCounter = AtomicLong(0L)
     private val metadataMutationSeq = AtomicLong(0L)
     private val registerMutex = Mutex()
+    private val pullMutex = Mutex()
     private val listenerRef = AtomicReference<MyPushListener?>(null)
     private val extraTransports = CopyOnWriteArrayList<PushTransport>()
 
@@ -445,7 +446,9 @@ object MyPush {
         return ok
     }
 
-    internal suspend fun pullAndProcessOffline(): Int {
+    // A live push may overtake a delayed message. lastSeq is telemetry only.
+    // Start at zero even on v0.1 servers, which still apply a cursor filter.
+    internal suspend fun pullAndProcessOffline(): Int = pullMutex.withLock {
         if (revoked.get()) return 0
         val st = store ?: return 0
         val api = apiClient ?: return 0
@@ -455,61 +458,36 @@ object MyPush {
             if (revoked.get()) return 0
         }
 
-        var totalProcessed = 0
-        var page = 0
-
-        while (page < MAX_PULL_PAGES && !revoked.get()) {
-            page++
-            var usedSinceSeq = st.lastSeq()
+        var processed = 0
+        for (page in 0 until MAX_PULL_PAGES) {
             val pulled = withDeviceAuthRetry { token ->
-                val currentSince = st.lastSeq()
-                usedSinceSeq = currentSince
-                api.pull(token, currentSince, PULL_PAGE_LIMIT)
+                api.pull(token, sinceSeq = 0L, limit = PULL_PAGE_LIMIT)
             } ?: break
+            if (pulled.messages.isEmpty()) break
 
-            if (pulled.messages.isEmpty()) {
-                if (pulled.latestSeq > st.lastSeq()) {
-                    st.updateLastSeq(pulled.latestSeq)
-                }
-                break
-            }
-
-            val ackIds = mutableListOf<String>()
-            var pageMaxSeq = usedSinceSeq
-            for (msg in pulled.messages) {
+            val device = st.deviceId()
+            val ids = pulled.messages.map { msg ->
+                check(msg.msgId.isNotBlank()) { "Missing inbox message ID" }
                 handleIncomingMessage(msg, advanceSeq = false)
-                if (msg.msgId.isNotBlank()) ackIds.add(msg.msgId)
-                if (msg.seq > pageMaxSeq) pageMaxSeq = msg.seq
+                // Re-ACK duplicates when the previous response was lost.
+                msg.msgId
             }
-            totalProcessed += pulled.messages.size
-
-            // Advance lastSeq ONLY AFTER server ACK succeeds so failed ACKs never orphan inbox rows.
             val acked = withDeviceAuthRetry { token ->
-                api.ack(token, ackIds, pageMaxSeq)
+                if (st.deviceId() != device) return@withDeviceAuthRetry false
+                api.ack(token, ids)
                 true
             } ?: break
-
-            val morePages = when (pulled.hasMore) {
-                true -> true
-                false -> false
-                null -> pulled.messages.size >= PULL_PAGE_LIMIT && pageMaxSeq > usedSinceSeq
-            }
-
-            if (acked) {
-                val persistedSeq = if (morePages) pageMaxSeq else maxOf(pageMaxSeq, pulled.latestSeq)
-                st.updateLastSeq(persistedSeq)
-            }
-
-            if (!morePages) break
+            if (!acked || st.deviceId() != device) break
+            st.updateLastSeq(pulled.messages.maxOf { it.seq })
+            processed += ids.size
+            if (!(pulled.hasMore ?: (ids.size >= PULL_PAGE_LIMIT))) break
         }
-        return totalProcessed
+        processed
     }
 
     internal fun handleIncomingMessage(msg: MyPushMessage, advanceSeq: Boolean = true): Boolean {
         val st = store ?: return false
-        if (advanceSeq && msg.seq > st.lastSeq()) {
-            st.updateLastSeq(msg.seq)
-        }
+        if (advanceSeq) st.updateLastSeq(msg.seq)
         val dedupKey = msg.eventId.ifBlank { msg.msgId }
         if (dedupKey.isNotBlank() && !st.markEventSeenIfNew(dedupKey)) {
             return false // Already displayed within 24h dedup window

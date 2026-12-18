@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -277,12 +278,18 @@ func ApplyPushOptions(req *PushRequest, opts ...PushOption) {
 
 // Client sends server-side push messages to a MyPush Push Center.
 type Client struct {
-	serverURL      string
-	appID          string
-	appSecret      string
-	httpClient     *http.Client
-	maxRetries     int
-	retryBaseDelay time.Duration
+	inlineDeliveries bool
+	serverURL        string
+	appID            string
+	appSecret        string
+	httpClient       *http.Client
+	maxRetries       int
+	retryBaseDelay   time.Duration
+}
+
+// WithInlineDeliveries requests v0.2-style per-device details in push responses.
+func WithInlineDeliveries(enabled bool) Option {
+	return func(c *Client) { c.inlineDeliveries = enabled }
 }
 
 // NewClient constructs a MyPush server SDK client authenticated with AppID + AppSecret.
@@ -412,7 +419,7 @@ func (c *Client) doRequest(
 			continue
 		}
 
-		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes))
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes+1))
 		_ = resp.Body.Close()
 		if readErr != nil {
 			if ctx.Err() != nil || attempt >= c.maxRetries {
@@ -425,6 +432,9 @@ func (c *Client) doRequest(
 		}
 
 		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if int64(len(raw)) > maxRespBytes {
+				return nil, fmt.Errorf("mypush: server returned HTTP %d but response exceeded %d bytes", resp.StatusCode, maxRespBytes)
+			}
 			return raw, nil
 		}
 
@@ -447,21 +457,80 @@ func (c *Client) doRequest(
 	return nil, errors.New("mypush: request failed after retries")
 }
 
+// Allocate the event ID before serializing the request. Every transport retry
+// must carry the same key, but two independent calls must remain independent.
+func eventID(id string) string {
+	if id = strings.TrimSpace(id); id != "" {
+		return id
+	}
+	var b [16]byte
+	rand.Read(b[:])
+	return "evt_" + hex.EncodeToString(b[:])
+}
+
+// Legacy servers can include every delivery in the response. Keep a bounded read and
+// distinguish oversized successful responses from failed sends.
+const maxPushResponseBytes = 16 << 20
+
+func (c *Client) appHeaders() map[string]string {
+	return map[string]string{"X-App-Id": c.appID, "Authorization": "Bearer " + c.appSecret}
+}
+
+func (c *Client) pushHeaders(contentType string) map[string]string {
+	h := c.appHeaders()
+	h["Content-Type"] = contentType
+	if !c.inlineDeliveries {
+		h["X-MyPush-Response"] = "summary"
+	}
+	return h
+}
+
+// DeliveryPage contains device deliveries and an empty NextCursor on the last page.
+type DeliveryPage struct {
+	Deliveries []Delivery `json:"deliveries"`
+	NextCursor string     `json:"next_cursor,omitempty"`
+}
+
+// ListDeliveries returns one page for an accepted message. Pass "" and 0 for the first 50.
+func (c *Client) ListDeliveries(ctx context.Context, msgID, cursor string, limit int) (*DeliveryPage, error) {
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	msgID = strings.TrimSpace(msgID)
+	if msgID == "" || msgID == "." || msgID == ".." || limit < 0 || limit > 200 {
+		return nil, errors.New("mypush: message ID and a limit between 0 and 200 are required")
+	}
+	if limit == 0 {
+		limit = 50
+	}
+	q := url.Values{"limit": {strconv.Itoa(limit)}}
+	if cursor != "" {
+		q.Set("cursor", cursor)
+	}
+	endpoint := c.serverURL + "/api/v1/push/" + url.PathEscape(msgID) + "/deliveries?" + q.Encode()
+	raw, err := c.doRequest(ctx, http.MethodGet, endpoint, c.appHeaders(), nil, maxPushResponseBytes)
+	if err != nil {
+		return nil, err
+	}
+	var page DeliveryPage
+	if err := json.Unmarshal(raw, &page); err != nil {
+		return nil, fmt.Errorf("decode deliveries: %w", err)
+	}
+	return &page, nil
+}
+
 // Push dispatches a structured push request to POST /api/v1/push.
 func (c *Client) Push(ctx context.Context, req PushRequest) (*PushResponse, error) {
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
+	req.EventID = eventID(req.EventID)
 	body, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("marshal push request: %w", err)
 	}
-	headers := map[string]string{
-		"Content-Type":  "application/json",
-		"X-App-Id":      c.appID,
-		"Authorization": "Bearer " + c.appSecret,
-	}
-	raw, err := c.doRequest(ctx, http.MethodPost, c.serverURL+"/api/v1/push", headers, body, 1<<20)
+	headers := c.pushHeaders("application/json")
+	raw, err := c.doRequest(ctx, http.MethodPost, c.serverURL+"/api/v1/push", headers, body, maxPushResponseBytes)
 	if err != nil {
 		return nil, err
 	}
@@ -551,11 +620,7 @@ func (c *Client) PushSimple(ctx context.Context, eventType, title, body string, 
 		q.Set("alias", strings.Join(po.Aliases, ","))
 		endpoint += "?" + q.Encode()
 	}
-	headers := map[string]string{
-		"Content-Type":  "text/plain; charset=utf-8",
-		"X-App-Id":      c.appID,
-		"Authorization": "Bearer " + c.appSecret,
-	}
+	headers := c.pushHeaders("text/plain; charset=utf-8")
 	if t := strings.TrimSpace(title); t != "" {
 		headers["Title"] = t
 	}
@@ -565,11 +630,9 @@ func (c *Client) PushSimple(ctx context.Context, eventType, title, body string, 
 	if po.DeepLink != "" {
 		headers["Click"] = po.DeepLink
 	}
-	if po.EventID != "" {
-		headers["X-Event-Id"] = po.EventID
-	}
+	headers["X-Event-Id"] = eventID(po.EventID)
 
-	raw, err := c.doRequest(ctx, http.MethodPost, endpoint, headers, []byte(body), 1<<20)
+	raw, err := c.doRequest(ctx, http.MethodPost, endpoint, headers, []byte(body), maxPushResponseBytes)
 	if err != nil {
 		return nil, err
 	}

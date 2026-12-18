@@ -61,6 +61,28 @@ export interface PushResponse {
   deliveries?: PushDelivery[];
 }
 
+export interface BroadcastJob {
+  msg_id: string;
+  event_id: string;
+  status: "queued" | "running" | "retrying" | "completed" | "failed" | "expired";
+  matched_count: number;
+  enqueued_count: number;
+  skipped_count: number;
+  webhook_count: number;
+  failures: number;
+  last_error?: string;
+  created_at: string;
+  updated_at: string;
+  expires_at: string;
+  next_retry_at?: string;
+  deduped?: boolean;
+}
+
+export interface DeliveryPage {
+  deliveries: PushDelivery[];
+  next_cursor?: string;
+}
+
 export interface HealthResponse {
   ok: boolean;
   version: string;
@@ -75,6 +97,7 @@ export interface MyPushClientOptions {
   timeoutMs?: number;
   maxRetries?: number;
   retryBaseDelayMs?: number;
+  inlineDeliveries?: boolean;
   fetchImpl?: typeof fetch;
 }
 
@@ -107,14 +130,20 @@ export declare class MyPushAPIError extends Error {
 export declare class MyPushClient {
   readonly serverUrl: string;
   readonly appId: string;
+  readonly inlineDeliveries: boolean;
   readonly maxRetries: number;
   readonly retryBaseDelayMs: number;
   constructor(opts: MyPushClientOptions);
   push(req: PushRequest): Promise<PushResponse>;
+  listDeliveries(msgId: string, options?: { cursor?: string; limit?: number }): Promise<DeliveryPage>;
   pushToAlias(alias: string, opts: PushShortcutOptions): Promise<PushResponse>;
   pushToDevice(deviceId: string, opts: PushShortcutOptions): Promise<PushResponse>;
   pushToTags(tags: string | string[], opts: PushShortcutOptions): Promise<PushResponse>;
   broadcast(opts: PushShortcutOptions): Promise<PushResponse>;
+  broadcastAsync(opts: PushShortcutOptions): Promise<BroadcastJob>;
+  submitBroadcast(req: PushRequest & { target: { broadcast: true } }): Promise<BroadcastJob>;
+  getBroadcast(msgId: string): Promise<BroadcastJob>;
+  retryBroadcast(msgId: string): Promise<BroadcastJob>;
   pushTemplate(
     templateCode: string,
     vars?: Record<string, string>,

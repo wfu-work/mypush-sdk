@@ -140,12 +140,14 @@ class MyPushSdkUnitTests {
             assertEquals(6L, pull.latestSeq)
             assertEquals(false, pull.hasMore)
 
-            api.ack(reg.deviceToken, listOf("msg_a"), 6L)
+            api.ack(reg.deviceToken, listOf("msg_a"))
             val pullReq = server.takeRequest()
             assertEquals("Bearer mpd_secret_tok", pullReq.getHeader("Authorization"))
             val ackReq = server.takeRequest()
             assertEquals("/api/v1/sdk/ack", ackReq.path)
-            assertTrue(ackReq.body.readUtf8().contains("msg_a"))
+            val ackBody = ackReq.body.readUtf8()
+            assertTrue(ackBody.contains("msg_a"))
+            assertFalse(ackBody.contains("max_seq"))
         } finally {
             server.shutdown()
         }
@@ -215,7 +217,7 @@ class MyPushSdkUnitTests {
             assertTrue(err401.isUnauthorized)
             assertFalse(err401.isDeviceRevoked)
 
-            val err403 = runCatching { api.ack("mpd_revoked", listOf("m1"), 1L) }.exceptionOrNull() as? PushApiException
+            val err403 = runCatching { api.ack("mpd_revoked", listOf("m1")) }.exceptionOrNull() as? PushApiException
             assertNotNull(err403)
             assertEquals(403, err403!!.statusCode)
             assertEquals("device_revoked", err403.errorCode)
@@ -389,7 +391,7 @@ class MyPushSdkUnitTests {
             assertEquals(12L, store.lastSeq())
             val ackFrame = testJson.decodeFromString<WSFrame>(receivedAck.get())
             assertEquals("ack", ackFrame.type)
-            assertEquals(12L, ackFrame.seq)
+            assertEquals(0L, ackFrame.seq)
             assertEquals("msg_ws_12", ackFrame.msgId)
         } finally {
             transport?.close()
@@ -765,19 +767,57 @@ class MyPushSdkUnitTests {
             assertEquals("lastSeq must stay at 2 until page 2 ACK succeeds", 2L, store.lastSeq())
             assertEquals(listOf("m1", "m2", "m3"), delivered.map { it.msgId })
 
-            // Verify requests sent: pull(0) -> ack(2) -> pull(2) -> ack(3 failed)
+            // Verify requests sent: pull pending -> ack IDs -> pull remaining -> ack fails
             assertEquals("/api/v1/sdk/pull?since_seq=0&limit=50", server.takeRequest().path)
             assertEquals("/api/v1/sdk/ack", server.takeRequest().path)
-            assertEquals("/api/v1/sdk/pull?since_seq=2&limit=50", server.takeRequest().path)
+            assertEquals("/api/v1/sdk/pull?since_seq=0&limit=50", server.takeRequest().path)
             assertEquals("/api/v1/sdk/ack", server.takeRequest().path)
 
-            // Second sync retries since_seq=2, dedup prevents duplicate delivery, ACK succeeds -> lastSeq=3!
+            // Second sync retries pending IDs, dedup prevents duplicate delivery, ACK succeeds -> lastSeq=3!
             val count = MyPush.pullAndProcessOffline()
             assertEquals(1, count)
             assertEquals(3L, store.lastSeq())
             assertEquals("m3 must be deduplicated on retry", 3, delivered.size)
-            assertEquals("/api/v1/sdk/pull?since_seq=2&limit=50", server.takeRequest().path)
+            assertEquals("/api/v1/sdk/pull?since_seq=0&limit=50", server.takeRequest().path)
             assertEquals("/api/v1/sdk/ack", server.takeRequest().path)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
+    fun olderDelayedMessagesAreReceivedAndReAckedBelowLiveSequence() = runBlocking {
+        val server = MockWebServer()
+        repeat(2) {
+            server.enqueue(MockResponse().setBody(
+                """{"messages":[{"seq":1,"msg_id":"early","event_id":"quiet"}],"latest_seq":20,"has_more":false}""",
+            ))
+            server.enqueue(MockResponse().setBody("""{"acked":1}"""))
+        }
+        server.start()
+        try {
+            val store = DeviceStore(InMemoryKV())
+            store.saveRegistration("device", "token", 0L, 30)
+            val delivered = mutableListOf<String>()
+            MyPush.initForTesting(
+                config = MyPushConfig(server.url("/").toString(), "app_demo", "mpc_key"),
+                store = store,
+                apiClient = PushApiClient(server.url("/").toString()),
+                listener = object : MyPushListener {
+                    override fun onMessageReceived(message: MyPushMessage): Boolean {
+                        delivered.add(message.msgId)
+                        return true
+                    }
+                },
+            )
+            MyPush.handleIncomingMessage(MyPushMessage(seq = 10, msgId = "live", eventId = "urgent"))
+            repeat(2) {
+                assertEquals(1, MyPush.pullAndProcessOffline())
+                assertEquals("/api/v1/sdk/pull?since_seq=0&limit=50", server.takeRequest().path)
+                assertEquals("""{"msg_ids":["early"]}""", server.takeRequest().body.readUtf8())
+            }
+            assertEquals(listOf("live", "early"), delivered)
+            assertEquals(10L, store.lastSeq())
         } finally {
             server.shutdown()
         }
@@ -857,7 +897,7 @@ class MyPushSdkUnitTests {
             assertEquals("dev_2", store.deviceId())
             assertEquals("mpd_tok_v3", store.deviceToken())
             assertEquals(1L, store.lastSeq())
-            assertEquals("/api/v1/sdk/pull?since_seq=5&limit=50", server.takeRequest().path)
+            assertEquals("/api/v1/sdk/pull?since_seq=0&limit=50", server.takeRequest().path)
             assertEquals("/api/v1/sdk/register", server.takeRequest().path)
             assertEquals("/api/v1/sdk/pull?since_seq=0&limit=50", server.takeRequest().path)
             assertEquals("/api/v1/sdk/ack", server.takeRequest().path)
@@ -869,7 +909,7 @@ class MyPushSdkUnitTests {
             assertEquals("", store.deviceToken())
             assertEquals(ConnectionState.DISCONNECTED, MyPush.connectionState())
             assertTrue(states.contains(ConnectionState.DISCONNECTED))
-            assertEquals("/api/v1/sdk/pull?since_seq=1&limit=50", server.takeRequest().path)
+            assertEquals("/api/v1/sdk/pull?since_seq=0&limit=50", server.takeRequest().path)
 
             // Step 4: subsequent pull makes ZERO network requests because device is revoked
             assertEquals(0, MyPush.pullAndProcessOffline())

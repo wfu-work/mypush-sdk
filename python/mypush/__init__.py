@@ -1,4 +1,6 @@
 from .client import (
+    BroadcastJob,
+    DeliveryPage,
     HealthResponse,
     MyPushAPIError,
     MyPushClient,
@@ -12,6 +14,8 @@ from .client import (
 )
 
 __all__ = [
+    "BroadcastJob",
+    "DeliveryPage",
     "HealthResponse",
     "MyPushAPIError",
     "MyPushClient",

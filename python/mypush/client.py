@@ -8,11 +8,13 @@ import hmac
 import json
 import math
 import time
+import uuid
 from dataclasses import dataclass, field
 from datetime import timezone
 from typing import Any, Dict, List, Optional, Sequence, Union
 from urllib import error as urllib_error
 from urllib import request as urllib_request
+from urllib.parse import quote, urlencode
 
 
 class Priority:
@@ -181,6 +183,37 @@ class PushResponse:
 
 
 @dataclass
+class BroadcastJob:
+    """Durable fan-out progress. Enqueued messages may still await device ACK."""
+    msg_id: str
+    event_id: str
+    status: str
+    matched_count: int = 0
+    enqueued_count: int = 0
+    skipped_count: int = 0
+    webhook_count: int = 0
+    failures: int = 0
+    last_error: str = ""
+    created_at: str = ""
+    updated_at: str = ""
+    expires_at: str = ""
+    next_retry_at: Optional[str] = None
+    deduped: bool = False
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> "BroadcastJob":
+        if not data.get("msg_id") or not data.get("event_id") or not data.get("status"):
+            raise MyPushError("incomplete broadcast job response")
+        return cls(**{key: data[key] for key in cls.__dataclass_fields__ if key in data})
+
+
+@dataclass
+class DeliveryPage:
+    deliveries: List[PushDelivery]
+    next_cursor: str = ""
+
+
+@dataclass
 class HealthResponse:
     ok: bool
     version: str
@@ -223,6 +256,7 @@ class MyPushClient:
         timeout: float = 10.0,
         max_retries: int = 2,
         retry_base_delay: float = 0.3,
+        inline_deliveries: bool = False,
     ) -> None:
         if not server_url or not server_url.strip() or not app_id or not app_id.strip() or not app_secret or not app_secret.strip():
             raise ValueError("server_url, app_id, and app_secret are required")
@@ -230,6 +264,7 @@ class MyPushClient:
         self.app_id = app_id.strip()
         self.app_secret = app_secret.strip()
         self.timeout = timeout
+        self.inline_deliveries = inline_deliveries
         self.max_retries = max(0, int(max_retries))
         self.retry_base_delay = max(0.0, float(retry_base_delay))
 
@@ -248,6 +283,9 @@ class MyPushClient:
         if payload is not None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
+            if not self.inline_deliveries:
+                headers["X-MyPush-Response"] = "summary"
+        if path.startswith(("/api/v1/push", "/api/v1/broadcasts")):
             headers["X-App-Id"] = self.app_id
             headers["Authorization"] = f"Bearer {self.app_secret}"
 
@@ -289,9 +327,25 @@ class MyPushClient:
         raise MyPushError("mypush request failed after retries")
 
     def push(self, req: Union[PushRequest, Dict[str, Any]]) -> PushResponse:
-        payload = req.to_dict() if isinstance(req, PushRequest) else req
+        payload = req.to_dict() if isinstance(req, PushRequest) else dict(req)
+        payload["event_id"] = (payload.get("event_id") or "").strip() or f"evt_{uuid.uuid4().hex}"
         data = self._request("POST", "/api/v1/push", payload)
         return PushResponse.from_dict(data)
+
+    def list_deliveries(self, msg_id: str, cursor: str = "", limit: int = 50) -> DeliveryPage:
+        """Fetch one page. Continue with next_cursor until it is empty."""
+        msg_id = msg_id.strip()
+        if msg_id in ("", ".", "..") or type(limit) is not int or not 1 <= limit <= 200:
+            raise ValueError("A message ID and a limit between 1 and 200 are required")
+        query = {"limit": str(limit)}
+        if cursor:
+            query["cursor"] = cursor
+        path = f"/api/v1/push/{quote(msg_id, safe='')}/deliveries?{urlencode(query)}"
+        data = self._request("GET", path)
+        return DeliveryPage(
+            deliveries=[PushDelivery.from_dict(item) for item in data["deliveries"]],
+            next_cursor=data.get("next_cursor") or "",
+        )
 
     def push_to_alias(
         self,
@@ -396,6 +450,53 @@ class MyPushClient:
                 target=PushTarget(broadcast=True),
             )
         )
+
+    def broadcast_async(
+        self,
+        title: str,
+        body: str,
+        priority: Optional[str] = Priority.HIGH,
+        deep_link: str = "",
+        event_id: str = "",
+        event_type: str = "",
+        data: Optional[Dict[str, str]] = None,
+        ttl_sec: int = 0,
+    ) -> BroadcastJob:
+        return self.submit_broadcast(
+            PushRequest(
+                title=title,
+                body=body,
+                priority=priority,
+                deep_link=deep_link,
+                event_id=event_id,
+                event_type=event_type,
+                data=dict(data) if data else {},
+                ttl_sec=ttl_sec,
+                target=PushTarget(broadcast=True),
+            )
+        )
+
+    def submit_broadcast(self, req: Union[PushRequest, Dict[str, Any]]) -> BroadcastJob:
+        """Accept a structured or templated broadcast, retaining one event ID across retries."""
+        payload = req.to_dict() if isinstance(req, PushRequest) else dict(req)
+        target = payload.get("target") or {}
+        if target.get("broadcast") is not True or any(target.get(key) for key in ("aliases", "tags", "device_ids")):
+            raise ValueError("Async broadcast requires a broadcast-only target")
+        payload["event_id"] = (payload.get("event_id") or "").strip() or f"evt_{uuid.uuid4().hex}"
+        return BroadcastJob.from_dict(self._request("POST", "/api/v1/broadcasts", payload))
+
+    @staticmethod
+    def _broadcast_path(msg_id: str) -> str:
+        msg_id = msg_id.strip()
+        if msg_id in ("", ".", ".."):
+            raise ValueError("A message ID is required")
+        return "/api/v1/broadcasts/" + quote(msg_id, safe="")
+
+    def get_broadcast(self, msg_id: str) -> BroadcastJob:
+        return BroadcastJob.from_dict(self._request("GET", self._broadcast_path(msg_id)))
+
+    def retry_broadcast(self, msg_id: str) -> BroadcastJob:
+        return BroadcastJob.from_dict(self._request("POST", self._broadcast_path(msg_id) + "/retry"))
 
     def push_template(
         self,

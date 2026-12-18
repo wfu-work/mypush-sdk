@@ -190,10 +190,11 @@ test("verifyWebhookSignature enforces HMAC and +/-300s replay window", () => {
 
 test("MyPushClient retries on 429 Retry-After, 5xx, and transient fetch errors", async () => {
   let attempts = 0;
+  const keys = [];
   const server = http.createServer(async (req, res) => {
-    for await (const _ of req) {
-      // drain
-    }
+    let raw = "";
+    for await (const chunk of req) raw += chunk;
+    keys.push(JSON.parse(raw).event_id);
     attempts += 1;
     if (attempts === 1) {
       res.writeHead(429, { "Content-Type": "application/json", "Retry-After": "0.02" });
@@ -227,6 +228,12 @@ test("MyPushClient retries on 429 Retry-After, 5xx, and transient fetch errors",
 
     assert.equal(res.msg_id, "msg_retry_ok");
     assert.equal(attempts, 3);
+    assert.ok(keys[0]);
+    assert.equal(new Set(keys).size, 1);
+    const req = { title: "Next" };
+    await cli.push(req);
+    assert.notEqual(keys[0], keys[3]);
+    assert.equal("event_id" in req, false);
     assert.ok(elapsed >= 15, `expected Retry-After delay >= 15ms, got ${elapsed}ms`);
 
     // Transient fetch network error retry
@@ -254,4 +261,65 @@ test("MyPushClient retries on 429 Retry-After, 5xx, and transient fetch errors",
   } finally {
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test("summary mode, authenticated delivery cursor and inline compatibility", async () => {
+  const calls = [];
+  const opts = {
+    serverUrl: "https://example.test", appId: "app", appSecret: "secret", maxRetries: 0,
+    fetchImpl: async (url, req) => {
+      calls.push({ url: new URL(url), ...req });
+      return new Response(JSON.stringify(req.method === "GET"
+        ? { deliveries: [{ id: "d2" }], next_cursor: "d2" }
+        : { msg_id: "msg_1", matched_count: 4 }));
+    },
+  };
+  const c = new MyPushClient(opts);
+  const receipt = await c.broadcast({ title: "title" });
+  assert.equal(calls[0].headers["X-MyPush-Response"], "summary");
+  const page = await c.listDeliveries(receipt.msg_id, { cursor: "d+1", limit: 2 });
+  assert.equal(calls[1].url.pathname, "/api/v1/push/msg_1/deliveries");
+  assert.equal(calls[1].url.searchParams.get("cursor"), "d+1");
+  assert.equal(calls[1].url.searchParams.get("limit"), "2");
+  assert.equal(calls[1].headers["X-App-Id"], "app");
+  assert.equal(calls[1].headers.Authorization, "Bearer secret");
+  assert.equal(page.deliveries[0].id, "d2");
+  assert.equal(page.next_cursor, "d2");
+  await assert.rejects(c.listDeliveries("msg_1", { limit: 201 }), RangeError);
+  await new MyPushClient({ ...opts, inlineDeliveries: true }).broadcast({ title: "title" });
+  assert.equal(calls[2].headers["X-MyPush-Response"], undefined);
+});
+
+test("durable broadcast submission, retry identity and progress", async () => {
+  const calls = [];
+  const sdk = new MyPushClient({
+    serverUrl: "https://example.test", appId: "a", appSecret: "s", retryBaseDelayMs: 0,
+    fetchImpl: async (url, options) => {
+      calls.push({ url: new URL(url).pathname, ...options });
+      if (calls.length === 1) return new Response("retry", { status: 503 });
+      return new Response(JSON.stringify({
+        msg_id: "msg_job", event_id: "e", status: "running", enqueued_count: 32,
+      }), { status: options.method === "GET" ? 200 : 202 });
+    },
+  });
+  const job = await sdk.broadcastAsync({ title: "title", body: "body" });
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url, "/api/v1/broadcasts");
+  assert.equal(calls[0].body, calls[1].body);
+  assert.ok(JSON.parse(calls[0].body).event_id);
+  assert.deepEqual(JSON.parse(calls[0].body).target, { broadcast: true });
+  assert.equal((await sdk.getBroadcast(job.msg_id)).enqueued_count, 32);
+  assert.equal(calls[2].url, "/api/v1/broadcasts/msg_job");
+  assert.equal(calls[2].method, "GET");
+  await sdk.retryBroadcast(job.msg_id);
+  assert.equal(calls[3].url, "/api/v1/broadcasts/msg_job/retry");
+  assert.equal(calls[3].method, "POST");
+  await sdk.submitBroadcast({ event_id: "stable", template_code: "notice", target: { broadcast: true } });
+  assert.equal(JSON.parse(calls[4].body).event_id, "stable");
+  for (const call of calls) {
+    assert.equal(call.headers.Authorization, "Bearer s");
+    assert.equal(call.headers["X-App-Id"], "a");
+  }
+  await assert.rejects(sdk.submitBroadcast({ target: { broadcast: true, tags: ["qa"] } }), TypeError);
+  await assert.rejects(sdk.getBroadcast(""), TypeError);
 });

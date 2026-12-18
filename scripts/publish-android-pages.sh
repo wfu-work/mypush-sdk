@@ -2,7 +2,7 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SDK_VERSION="${SDK_VERSION:-0.1.0}"
+SDK_VERSION="${SDK_VERSION:-0.4.0}"
 ANDROID_HOME="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
 REMOTE="${REMOTE:-origin}"
 BRANCH="${BRANCH:-gh-pages}"

@@ -1,6 +1,7 @@
 package com.xiaoxi.mypush.sdk.internal
 
 import com.xiaoxi.mypush.sdk.APIErrorResponse
+import com.xiaoxi.mypush.sdk.BuildConfig
 import com.xiaoxi.mypush.sdk.SDKAckRequest
 import com.xiaoxi.mypush.sdk.SDKPullResponse
 import com.xiaoxi.mypush.sdk.SDKRegisterRequest
@@ -63,7 +64,7 @@ internal class PushApiClient(
         manufacturer: String = "",
         model: String = "",
         osVersion: String = "",
-        sdkVersion: String = "0.1.0",
+        sdkVersion: String = BuildConfig.SDK_VERSION,
         batteryUnrestricted: Boolean = false,
         lockscreenPublic: Boolean = true,
         timestampSec: Long = System.currentTimeMillis() / 1000L,
@@ -121,8 +122,8 @@ internal class PushApiClient(
             executeJson(req)
         }
 
-    suspend fun ack(deviceToken: String, msgIds: List<String>, maxSeq: Long) = withContext(Dispatchers.IO) {
-        val payload = json.encodeToString(SDKAckRequest(msgIds = msgIds, maxSeq = maxSeq))
+    suspend fun ack(deviceToken: String, msgIds: List<String>) = withContext(Dispatchers.IO) {
+        val payload = json.encodeToString(SDKAckRequest(msgIds = msgIds))
         val req = Request.Builder()
             .url("$normalizedBase/api/v1/sdk/ack")
             .header("Authorization", "Bearer $deviceToken")

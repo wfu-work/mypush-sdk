@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from "node:crypto";
+import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 
 export const Priority = Object.freeze({
   NORMAL: "normal",
@@ -75,6 +75,7 @@ export class MyPushClient {
    * @param {number} [opts.timeoutMs=10000]
    * @param {number} [opts.maxRetries=2]
    * @param {number} [opts.retryBaseDelayMs=300]
+   * @param {boolean} [opts.inlineDeliveries=false] Request legacy push details.
    * @param {typeof fetch} [opts.fetchImpl]
    */
   constructor({
@@ -84,6 +85,7 @@ export class MyPushClient {
     timeoutMs = 10000,
     maxRetries = 2,
     retryBaseDelayMs = 300,
+    inlineDeliveries = false,
     fetchImpl = globalThis.fetch,
   }) {
     if (!serverUrl || !String(serverUrl).trim() || !appId || !String(appId).trim() || !appSecret || !String(appSecret).trim()) {
@@ -95,6 +97,7 @@ export class MyPushClient {
     this.timeoutMs = timeoutMs;
     this.maxRetries = Math.max(0, Number.isFinite(maxRetries) ? Math.floor(maxRetries) : 2);
     this.retryBaseDelayMs = Math.max(0, Number.isFinite(retryBaseDelayMs) ? retryBaseDelayMs : 300);
+    this.inlineDeliveries = inlineDeliveries;
     this.fetchImpl = fetchImpl;
   }
 
@@ -158,10 +161,63 @@ export class MyPushClient {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        ...(!this.inlineDeliveries && { "X-MyPush-Response": "summary" }),
         "X-App-Id": this.appId,
         Authorization: `Bearer ${this.appSecret}`,
       },
-      body: JSON.stringify(req),
+      body: JSON.stringify({ ...req, event_id: req.event_id?.trim() || `evt_${randomUUID()}` }),
+    });
+  }
+
+  /** Submit a durable all-device broadcast. The receipt's msg_id identifies the job. */
+  async broadcastAsync(opts) {
+    return this.submitBroadcast(buildShortcutPayload({ broadcast: true }, opts));
+  }
+
+  /** Submit a structured broadcast, including template variables if needed. */
+  async submitBroadcast(req) {
+    const t = req.target;
+    if (t?.broadcast !== true || t.aliases?.length || t.tags?.length || t.device_ids?.length) {
+      throw new TypeError("Async broadcast requires a broadcast-only target");
+    }
+    const body = JSON.stringify({ ...req, event_id: req.event_id?.trim() || `evt_${randomUUID()}` });
+    return this._broadcastRequest("POST", "", body);
+  }
+
+  async getBroadcast(msgId) {
+    return this._broadcastRequest("GET", msgId);
+  }
+
+  async retryBroadcast(msgId) {
+    return this._broadcastRequest("POST", msgId);
+  }
+
+  async _broadcastRequest(method, msgId, body) {
+    let path = "/api/v1/broadcasts";
+    const headers = { "X-App-Id": this.appId, Authorization: `Bearer ${this.appSecret}` };
+    if (body !== undefined) {
+      headers["Content-Type"] = "application/json";
+    } else {
+      const id = typeof msgId === "string" ? msgId.trim() : "";
+      if (!id || id === "." || id === "..") throw new TypeError("A message ID is required");
+      path += "/" + encodeURIComponent(id) + (method === "POST" ? "/retry" : "");
+    }
+    const job = await this._requestJson(path, { method, headers, body });
+    if (!job.msg_id || !job.status) throw new Error("Incomplete broadcast job response");
+    return job;
+  }
+
+  /** Read one page. Pass next_cursor back as cursor until it is absent. */
+  async listDeliveries(msgId, { cursor = "", limit = 50 } = {}) {
+    const id = typeof msgId === "string" ? msgId.trim() : "";
+    if (!id || id === "." || id === ".." || !Number.isInteger(limit) || limit < 1 || limit > 200) {
+      throw new RangeError("A message ID and a limit between 1 and 200 are required");
+    }
+    const query = new URLSearchParams({ limit: String(limit) });
+    if (cursor) query.set("cursor", cursor);
+    return this._requestJson(`/api/v1/push/${encodeURIComponent(id)}/deliveries?${query}`, {
+      method: "GET",
+      headers: { "X-App-Id": this.appId, Authorization: `Bearer ${this.appSecret}` },
     });
   }
 

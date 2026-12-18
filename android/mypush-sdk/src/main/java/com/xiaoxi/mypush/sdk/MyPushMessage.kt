@@ -83,7 +83,6 @@ internal data class APIErrorResponse(
 @Serializable
 internal data class SDKAckRequest(
     @SerialName("msg_ids") val msgIds: List<String> = emptyList(),
-    @SerialName("max_seq") val maxSeq: Long = 0L,
 )
 
 enum class ConnectionState {

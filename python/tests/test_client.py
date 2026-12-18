@@ -28,7 +28,31 @@ class _TestHandler(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         return
 
+    def broadcast_job(self, status):
+        if (self.headers.get("X-App-Id") != "app_py" or
+                self.headers.get("Authorization") != "Bearer mps_py_secret"):
+            self.send_error(401)
+            return
+        self.send_response(200 if self.command == "GET" else 202)
+        self.end_headers()
+        self.wfile.write(json.dumps({
+            "msg_id": "msg_job", "event_id": _TestHandler.keys[-1],
+            "status": status, "matched_count": 40, "enqueued_count": 32,
+            "next_retry_at": "2026-12-01T00:00:00Z", "extra": True,
+        }).encode())
+
     def do_GET(self):
+        if self.path == "/api/v1/broadcasts/msg_job":
+            return self.broadcast_job("retrying")
+        if self.path == "/api/v1/push/msg_1/deliveries?limit=2&cursor=d%2B1":
+            if (self.headers.get("X-App-Id") != "app_py" or
+                    self.headers.get("Authorization") != "Bearer mps_py_secret"):
+                self.send_error(401)
+                return
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b'{"deliveries":[{"id":"d2","status":"acked"}],"next_cursor":"d2"}')
+            return
         if self.path == "/healthz":
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -43,8 +67,20 @@ class _TestHandler(BaseHTTPRequestHandler):
     def do_POST(self):
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length)
+        if self.path == "/api/v1/broadcasts":
+            _TestHandler.last_body = json.loads(raw)
+            _TestHandler.keys.append(_TestHandler.last_body["event_id"])
+            if len(_TestHandler.keys) == 1:
+                self.send_response(503)
+                self.end_headers()
+                return
+            return self.broadcast_job("queued")
+        if self.path == "/api/v1/broadcasts/msg_job/retry":
+            return self.broadcast_job("running")
         if self.path == "/api/v1/push":
+            _TestHandler.response_mode = self.headers.get("X-MyPush-Response")
             _TestHandler.push_calls += 1
+            _TestHandler.keys.append(json.loads(raw).get("event_id"))
             if _TestHandler.fail_sequence:
                 status, headers, payload = _TestHandler.fail_sequence.pop(0)
                 self.send_response(status)
@@ -98,9 +134,41 @@ class MyPushPythonSDKTest(unittest.TestCase):
         _TestHandler.last_app_id = ""
         _TestHandler.last_body = {}
         _TestHandler.push_calls = 0
+        _TestHandler.keys = []
         _TestHandler.fail_sequence = []
         _TestHandler.delivery_payload = None
         self.base = f"http://127.0.0.1:{self.port}"
+
+    def test_broadcast_job(self):
+        client = MyPushClient(self.base, "app_py", "mps_py_secret", retry_base_delay=0)
+        job = client.broadcast_async("title", "body")
+        self.assertTrue(job.event_id)
+        self.assertEqual(_TestHandler.keys, [job.event_id, job.event_id])
+        self.assertEqual(_TestHandler.last_body["target"], {"broadcast": True})
+        self.assertEqual(job.status, "queued")
+        status = client.get_broadcast(job.msg_id)
+        self.assertEqual(status.enqueued_count, 32)
+        self.assertEqual(status.status, "retrying")
+        self.assertTrue(status.next_retry_at)
+        self.assertEqual(client.retry_broadcast(job.msg_id).status, "running")
+        job = client.submit_broadcast({"event_id": "persist", "template_code": "demo", "target": {"broadcast": True}})
+        self.assertEqual(job.event_id, "persist")
+        with self.assertRaises(ValueError):
+            client.submit_broadcast({"target": {"broadcast": True, "aliases": ["qa"]}})
+        with self.assertRaises(ValueError):
+            client.get_broadcast("")
+
+    def test_summary_and_delivery_page(self):
+        cli = MyPushClient(self.base, "app_py", "mps_py_secret")
+        cli.broadcast("title", "body")
+        self.assertEqual(_TestHandler.response_mode, "summary")
+        page = cli.list_deliveries("msg_1", "d+1", 2)
+        self.assertEqual(page.next_cursor, "d2")
+        self.assertEqual(page.deliveries[0].status, "acked")
+        with self.assertRaises(ValueError):
+            cli.list_deliveries("msg_1", limit=201)
+        MyPushClient(self.base, "app_py", "mps_py_secret", inline_deliveries=True).broadcast("title", "body")
+        self.assertIsNone(_TestHandler.response_mode)
 
     def test_push_shortcuts_health_and_auth_error(self):
         cli = MyPushClient(self.base, "app_py", "mps_py_secret")
@@ -218,6 +286,12 @@ class MyPushPythonSDKTest(unittest.TestCase):
 
         self.assertEqual(resp.msg_id, "msg_p1")
         self.assertEqual(_TestHandler.push_calls, 3)
+        self.assertTrue(_TestHandler.keys[0])
+        self.assertEqual(len(set(_TestHandler.keys)), 1)
+        request = {"title": "Next"}
+        cli.push(request)
+        self.assertNotEqual(_TestHandler.keys[0], _TestHandler.keys[3])
+        self.assertNotIn("event_id", request)
         self.assertGreaterEqual(elapsed, 0.018)
 
     def test_full_delivery_parsing_and_partial_defaults(self):

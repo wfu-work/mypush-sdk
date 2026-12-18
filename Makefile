@@ -5,7 +5,7 @@ ROOT := $(CURDIR)
 CGO_ENABLED := 0
 GO_ENV := CGO_ENABLED=$(CGO_ENABLED)
 ANDROID_HOME ?= $(HOME)/Library/Android/sdk
-SDK_VERSION ?= 0.1.0
+SDK_VERSION ?= 0.4.0
 
 .PHONY: help gate test-all test-go test-node test-python test-android \
 	build-sample publish-android-local publish-android-github publish-android-static publish-android-pages clean

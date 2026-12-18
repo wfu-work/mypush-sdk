@@ -50,7 +50,7 @@ internal class SharedPrefsKeyValueStore(context: Context) : KeyValueStore {
 }
 
 /**
- * Persists SDK registration credentials, monotonic `lastSeq` watermark, full [MyPushConfig],
+ * Persists SDK registration credentials, monotonic `lastSeq` telemetry, full [MyPushConfig],
  * metadata sync state, and a JSON-encoded 24-hour LRU deduplication ring for incoming `eventId`s.
  */
 internal class DeviceStore(

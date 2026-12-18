@@ -348,3 +348,167 @@ func TestPushSimple(t *testing.T) {
 			gotPath, gotQuery, gotTitle, gotPriority, gotClick, gotEventID, gotAuth, gotBody, resp)
 	}
 }
+
+func TestStableEventIDAcrossTransportRetries(t *testing.T) {
+	keys := make(chan string, 6)
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		key := r.Header.Get("X-Event-Id")
+		if r.URL.Path == "/api/v1/push" {
+			var req mypush.PushRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Error(err)
+			}
+			key = req.EventID
+		}
+		keys <- key
+		if attempts.Add(1)%2 == 1 {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		fmt.Fprint(w, "{}")
+	}))
+	defer srv.Close()
+	c := mypush.NewClient(srv.URL, "app", "secret", mypush.WithRetryBaseDelay(0))
+	ctx := context.Background()
+	for i := 0; i < 2; i++ {
+		if _, err := c.Push(ctx, mypush.PushRequest{Title: "duplicate text"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := c.PushSimple(ctx, "event", "title", "body"); err != nil {
+		t.Fatal(err)
+	}
+	if len(keys) != 6 {
+		t.Fatalf("expected 6 HTTP requests, got %d", len(keys))
+	}
+	seen := map[string]bool{}
+	for len(keys) > 0 {
+		first, retry := <-keys, <-keys
+		if first == "" || first != retry || seen[first] {
+			t.Fatalf("bad keys %q %q", first, retry)
+		}
+		seen[first] = true
+	}
+}
+
+func TestLargeDeliveryResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, `{"matched_count":3000,"deliveries":[`)
+		for i := range 3000 {
+			if i > 0 {
+				fmt.Fprint(w, ",")
+			}
+			fmt.Fprintf(w, `{"id":"device_%d","body":"%0400d"}`, i, i)
+		}
+		fmt.Fprint(w, `]}`)
+	}))
+	defer srv.Close()
+	c := mypush.NewClient(srv.URL, "app", "secret")
+	resp, err := c.Broadcast(context.Background(), "demo", "body")
+	if err != nil || len(resp.Deliveries) != 3000 {
+		t.Fatalf("expected 3000 deliveries: %v", err)
+	}
+}
+
+func TestSummaryAndDeliveryPage(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer secret" || r.Header.Get("X-App-Id") != "app" {
+			t.Error("missing credentials")
+		}
+		switch r.URL.Path {
+		case "/api/v1/push/msg_1/deliveries":
+			if r.Method != "GET" || r.URL.Query().Get("cursor") != "d+1" || r.URL.Query().Get("limit") != "2" {
+				t.Errorf("page %s %s", r.Method, r.URL)
+			}
+			fmt.Fprint(w, `{"deliveries":[{"id":"d2","status":"acked"}],"next_cursor":"d2"}`)
+		case "/api/v1/push", "/push/app/hello":
+			if r.Header.Get("X-MyPush-Response") == "summary" {
+				fmt.Fprint(w, `{"msg_id":"msg_1","matched_count":4}`)
+			} else {
+				fmt.Fprint(w, `{"msg_id":"msg_1","deliveries":[{"id":"d1"}]}`)
+			}
+		default:
+			t.Errorf("unexpected URL %s", r.URL)
+		}
+	}))
+	defer srv.Close()
+	c := mypush.NewClient(srv.URL, "app", "secret")
+	ctx := context.Background()
+	resp, err := c.Broadcast(ctx, "t", "b")
+	if err != nil || resp.MatchedCount != 4 || len(resp.Deliveries) != 0 {
+		t.Fatalf("summary %+v %v", resp, err)
+	}
+	simple, err := c.PushSimple(ctx, "hello", "t", "b")
+	if err != nil || simple.MatchedCount != 4 {
+		t.Fatalf("simple %+v %v", simple, err)
+	}
+	page, err := c.ListDeliveries(ctx, resp.MsgID, "d+1", 2)
+	if err != nil || page.NextCursor != "d2" || len(page.Deliveries) != 1 || page.Deliveries[0].Status != "acked" {
+		t.Fatalf("page %+v %v", page, err)
+	}
+	if _, err := c.ListDeliveries(ctx, "msg_1", "", 201); err == nil {
+		t.Fatal("oversized page")
+	}
+	inline, err := mypush.NewClient(srv.URL, "app", "secret", mypush.WithInlineDeliveries(true)).Broadcast(ctx, "t", "b")
+	if err != nil || len(inline.Deliveries) != 1 {
+		t.Fatalf("inline %+v %v", inline, err)
+	}
+}
+
+func TestAsyncBroadcastIdentityAndProgress(t *testing.T) {
+	var attempts atomic.Int32
+	events := make(chan string, 3)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-App-Id") != "a" || r.Header.Get("Authorization") != "Bearer secret" {
+			t.Error("wrong credentials")
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "POST /api/v1/broadcasts":
+			var req mypush.PushRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil || !req.Target.Broadcast || req.EventID == "" {
+				t.Error("bad payload", err)
+			}
+			events <- req.EventID
+			if attempts.Add(1) == 1 {
+				w.WriteHeader(503)
+				return
+			}
+			w.WriteHeader(202)
+			fmt.Fprintf(w, `{"msg_id":"m","event_id":%q,"status":"queued","matched_count":71}`, req.EventID)
+		case "GET /api/v1/broadcasts/m":
+			fmt.Fprint(w, `{"msg_id":"m","event_id":"e","status":"retrying","enqueued_count":32,"next_retry_at":"2026-12-01T00:00:00Z"}`)
+		case "POST /api/v1/broadcasts/m/retry":
+			w.WriteHeader(202)
+			fmt.Fprint(w, `{"msg_id":"m","event_id":"e","status":"running","enqueued_count":32}`)
+		default:
+			t.Error(r.URL)
+			w.WriteHeader(404)
+		}
+	}))
+	defer srv.Close()
+	c := mypush.NewClient(srv.URL, "a", "secret", mypush.WithRetryBaseDelay(0))
+	ctx := t.Context()
+	j, err := c.BroadcastAsync(ctx, "title", "body")
+	if err != nil || j.MatchedCount != 71 || j.EventID == "" || len(events) != 2 || <-events != j.EventID || <-events != j.EventID {
+		t.Fatal(j, err)
+	}
+	got, err := c.GetBroadcast(ctx, j.MsgID)
+	if err != nil || got.Status != "retrying" || got.EnqueuedCount != 32 || got.NextRetryAt == nil {
+		t.Fatal(got, err)
+	}
+	retry, err := c.RetryBroadcast(ctx, j.MsgID)
+	if err != nil || retry.Status != "running" {
+		t.Fatal(retry, err)
+	}
+	explicit, err := c.SubmitBroadcast(ctx, mypush.PushRequest{TemplateCode: "demo", EventID: "stable", Target: mypush.Target{Broadcast: true}})
+	if err != nil || explicit.EventID != "stable" {
+		t.Fatal(explicit, err)
+	}
+	if _, err := c.GetBroadcast(ctx, ""); err == nil {
+		t.Fatal("missing id")
+	}
+	if _, err := c.SubmitBroadcast(ctx, mypush.PushRequest{Target: mypush.Target{Broadcast: true, Aliases: []string{"qa"}}}); err == nil {
+		t.Fatal("mixed target")
+	}
+}

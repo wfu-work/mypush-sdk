@@ -4,7 +4,7 @@
 
 **MyPush 私有统一推送中心官方多语言 SDK 集合**
 
-零 GMS 依赖的 Android 锁屏必达推送 SDK，以及零第三方依赖的 Go / Node.js / Python 业务服务端推送 SDK。
+零 GMS 依赖的 Android 推送 SDK，以及零第三方依赖的 Go / Node.js / Python 业务服务端推送 SDK。
 
 [![Android](https://img.shields.io/badge/Android-minSdk%2026%2B%20%7C%20Zero--GMS-3DDC84?logo=android&logoColor=white)](#android-sdk)
 [![Go](https://img.shields.io/badge/Go-1.24%2B%20%7C%20Zero--Deps-00ADD8?logo=go&logoColor=white)](#go-sdk)
@@ -21,7 +21,7 @@
 ## ✨ 核心特性
 
 - **零 GMS、免第三方 App 的 Android 推送**：无需 Google Play 服务，也无需用户安装 ntfy 等第三方客户端，内置于业务 App 即可独立收发推送。
-- **锁屏必达与零丢包闭环**：基于 Android 14/15 `FOREGROUND_SERVICE_TYPE_REMOTE_MESSAGING` 持久 WebSocket 长连接 + 服务端离线信箱 `seq` 续传 + WorkManager 定时补拉 + 24 小时 `event_id` 幂等去重。
+- **逐条确认与补发**。Android 通过 WebSocket 接收实时消息，使用 WorkManager 定时补拉。两条通道都按消息 ID 确认，并对已接收的事件去重。
 - **国产 ROM 保活引导助手**：内置 `MyPushOemHelper` 与 `MyPushDiagnostics`，一键检测通知权限、电池优化与锁屏可见性，适配 vivo OriginOS / iQOO、小米 HyperOS / MIUI、华为 HarmonyOS / EMUI、OPPO / 一加 ColorOS。
 - **三套零第三方依赖服务端 SDK**：Go、Node.js (ESM + TypeScript 类型定义)、Python 均仅使用语言标准库实现，体积轻量，即插即用。
 - **严格双凭据权限隔离**：移动端与服务端密钥分离，避免业务发信密钥随 APK 泄露。
@@ -84,7 +84,7 @@ dependencyResolutionManagement {
 
 ```kotlin
 dependencies {
-    implementation("com.xiaoxi.mypush:mypush-sdk:0.1.0")
+    implementation("com.xiaoxi.mypush:mypush-sdk:0.4.0")
 }
 ```
 
@@ -217,7 +217,7 @@ go get github.com/wfu-work/mypush-sdk/go/mypush@latest
 ```
 
 > [!TIP]
-> 本仓库使用子模块 `go/go.mod`，发布 Git 标签时请使用 `go/v0.1.0` 格式以便 `go get` 精确解析版本。
+> 本仓库使用子模块 `go/go.mod`，发布 Git 标签时请使用 `go/v0.4.0` 格式以便 `go get` 精确解析版本。
 
 #### 使用示例
 
@@ -399,6 +399,74 @@ ok = verify_webhook_signature(
 
 ---
 
+## v0.4 异步广播
+
+需要 v0.4 服务端。现有 `Broadcast` 或 `broadcast` 保持同步语义。新方法返回持久化的 `BroadcastJob`，以 `msg_id` 查进度和明细。如服务端暂未升级，异步调用会报错，SDK 不会自动改用同步发送。Android 使用原有设备接收协议，无需访问任务管理接口。
+
+| 操作 | Go | Node.js / TypeScript | Python |
+|---|---|---|---|
+| 提交全员任务 | `BroadcastAsync` | `broadcastAsync` | `broadcast_async` |
+| 自定义模板或完整请求 | `SubmitBroadcast` | `submitBroadcast` | `submit_broadcast` |
+| 查进度 | `GetBroadcast` | `getBroadcast` | `get_broadcast` |
+| 继续未过期的失败任务 | `RetryBroadcast` | `retryBroadcast` | `retry_broadcast` |
+
+```go
+job, err := client.BroadcastAsync(ctx, "巡检完成", "报告已生成", mypush.WithEventID("report-42"))
+if err != nil { return err }
+progress, err := client.GetBroadcast(ctx, job.MsgID)
+if err != nil { return err }
+fmt.Println(progress.Status, progress.EnqueuedCount, progress.SkippedCount)
+```
+
+```js
+const job = await client.broadcastAsync({
+  title: "巡检完成", body: "报告已生成", eventId: "report-42"
+});
+const progress = await client.getBroadcast(job.msg_id);
+console.log(progress.status, progress.enqueued_count, progress.skipped_count);
+```
+
+```python
+import time
+
+job = client.broadcast_async("巡检完成", "报告已生成", event_id="report-42")
+deadline = time.monotonic() + 60
+while job.status in ("queued", "running", "retrying") and time.monotonic() < deadline:
+    time.sleep(2)
+    job = client.get_broadcast(job.msg_id)
+print(job.msg_id, job.status, job.enqueued_count, job.skipped_count)
+```
+
+- 完整请求使用 `{"template_code":"report","vars":{"id":"42"},"target":{"broadcast":true}}`。请勿附带别名、设备 ID 或标签。
+- HTTP 202 表示任务已持久化。`matched_count` 是提交时的设备数，`enqueued_count` 是已入箱数，`skipped_count` 是跳过数。`completed` 表示入箱处理完毕，设备确认状态请通过下方分页接口查看。`expired` 表示剩余设备超过 TTL。`failed` 时检查 `last_error`，修复后使用原 `msg_id` 重试。
+- SDK 自动重试会沿用事件 ID。跨调用或进程重启请复用业务 `event_id`，并保存 `msg_id`。异步去重时长取服务端去重窗口与消息 TTL 中较长者。同一窗口内将同一事件 ID 用于同步和异步发送会收到 HTTP 409。中途停止查询不会取消服务端任务。
+
+## v0.3 推送汇总与设备明细分页
+
+**先升级服务端。** Go、Node.js 和 Python 默认携带 `X-MyPush-Response: summary`，推送结果保留消息 ID 和计数，省去内联设备列表。业务代码请用 `matched_count` 判断命中设备数。需要查看当前状态时，使用首次受理或幂等重试返回的 `msg_id` 分页读取。Android 端无需业务密钥或这组查询接口。
+
+| SDK | 读取一页 | 保留旧版内联明细的客户端选项 |
+|---|---|---|
+| Go | `client.ListDeliveries(ctx, resp.MsgID, cursor, 50)` | `mypush.WithInlineDeliveries(true)` |
+| Node.js / TypeScript | `await client.listDeliveries(resp.msg_id, { cursor, limit: 50 })` | `inlineDeliveries: true` |
+| Python | `client.list_deliveries(resp.msg_id, cursor=cursor, limit=50)` | `inline_deliveries=True` |
+
+`GET /api/v1/push/{msg_id}/deliveries` 每页 1–200 条，默认 50。Go 传 0 也使用默认值。游标从空字符串开始，下一页使用 `next_cursor`（Go 为 `NextCursor`）。字段为空或缺省时结束。每页按投递 ID 排序，仅返回当前应用保留的设备投递，排除 Webhook 与去重审计。ACK 可能在翻页期间改变状态。旧服务端会忽略汇总请求头，仍可发送，分页查询需 v0.3 服务端。
+
+```python
+receipt = client.broadcast("巡检完成", "报告已生成", event_id="report-42")
+cursor = ""
+while True:
+    page = client.list_deliveries(receipt.msg_id, cursor=cursor)
+    for item in page.deliveries:
+        print(item.device_id, item.status)
+    cursor = page.next_cursor
+    if not cursor:
+        break
+```
+
+Go 对单次响应保留 16 MiB 读取上限。大正文导致明细页超限时，减小 `limit` 并用同一个游标重读该页，无需重新发送推送。
+
 ## 🛡️ 服务端 SDK 重试、限流与 Webhook 防重放说明
 
 ### 自动重试与 `Retry-After` 支持
@@ -408,7 +476,9 @@ Go / Node.js / Python 三套服务端 SDK 均内置指数退避重试机制：
 - **触发条件**：仅对 `HTTP 429 Too Many Requests`、`HTTP 5xx` 与瞬时网络异常自动重试；`HTTP 400 / 401 / 403 / 404` 等客户端错误立即返回不重试。
 - **默认配置**：默认最多重试 `2` 次（共 `3` 次尝试），基础退避间隔 `300ms`（指数递增 `300ms -> 600ms`）。可通过 Go `WithMaxRetries` / `WithRetryBaseDelay`、Node `maxRetries` / `retryBaseDelayMs`、Python `max_retries` / `retry_base_delay` 自定义（设为 `0` 可关闭重试）。
 - **`Retry-After` 优先**：当服务端返回 `429` 或 `503` 并携带 `Retry-After` 响应头（支持秒数与 RFC 9110 HTTP-date 格式）时，SDK 自动按响应头建议时长等待后再重试；Go SDK 在等待期间实时响应 `ctx.Done()` 取消信号。
-- **幂等建议**：在业务关键推送中传入唯一 `event_id`（服务端提供 24 小时幂等去重），可确保重试期间不会产生重复通知。
+- **v0.2 发送幂等**。Go、Node.js、Python 每次调用时会为缺省或空白的 `event_id` 生成一个 ID，自动重试沿用同一个值。Go 简易接口使用 `X-Event-Id`。跨调用或跨进程重试需由业务方传入相同的稳定 ID。服务端默认去重 24 小时，窗口内同一应用与事件 ID 以首次受理的内容为准。重复请求返回原始 `msg_id` 和受理汇总。
+- **Android 升级**。建议先升级服务端，再更新 SDK。v0.2 按 ID 确认，补拉和重连从未确认消息开始，已见最大序号只用于诊断。重复收到的事件仍会回 ACK，本地去重窗口为 24 小时，最多记录 1,000 个事件。ACK 表示 SDK 收到消息，系统通知能否展示还受权限和宿主应用行为影响。
+- **Go 响应大小**。推送成功响应最多读取 16 MiB，超过时返回包含成功状态码的明确错误。业务方需核对投递结果，重试时使用相同事件 ID。
 
 ### Webhook HMAC-SHA256 验签与时间窗口（`maxSkew`）
 
@@ -442,7 +512,7 @@ make test-all
 make build-sample
 
 # 一键编译并发布 Android SDK 至 GitHub Pages 免 Token 公共 Maven（gh-pages 分支）
-make publish-android-pages SDK_VERSION=0.1.0
+make publish-android-pages SDK_VERSION=0.4.0
 
 # 发布 Android SDK 到本机 ~/.m2（Maven Local）
 make publish-android-local
@@ -451,7 +521,7 @@ make publish-android-local
 make publish-android-static
 
 # 发布 Android SDK 到 GitHub Packages（需配置 GITHUB_ACTOR 与 GITHUB_TOKEN，或推送 v* 标签由 Actions 自动发布）
-GITHUB_ACTOR=wfu-work GITHUB_TOKEN=ghp_xxx make publish-android-github SDK_VERSION=0.1.0
+GITHUB_ACTOR=wfu-work GITHUB_TOKEN=ghp_xxx make publish-android-github SDK_VERSION=0.4.0
 ```
 
 > [!TIP]
