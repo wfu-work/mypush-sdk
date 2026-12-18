@@ -1,0 +1,132 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "com.xiaoxi.mypush",
+    "module": "mypush-sdk",
+    "version": "0.4.0",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "9.9.4"
+    }
+  },
+  "variants": [
+    {
+      "name": "releaseVariantReleaseApiPublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-api"
+      },
+      "files": [
+        {
+          "name": "mypush-sdk-0.4.0.aar",
+          "url": "mypush-sdk-0.4.0.aar",
+          "size": 207424,
+          "sha512": "9f6905477a4a22457e9a3a03c96ac76456444570ab80d29dde8a4973567de73a8564c962631f112f20dffb6bbcbe13a4202ee110f13bd9750716201e4dfdf3ed",
+          "sha256": "eb69345132913401ad82c2f4c275a2206a7b33e57bcc7a4dff8e136bd7a19917",
+          "sha1": "48463f416ca7d5b0f5a3b3aaf207ad70a98a1137",
+          "md5": "517b246c69334e3f29494e63c7b24ad7"
+        }
+      ]
+    },
+    {
+      "name": "releaseVariantReleaseRuntimePublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-runtime"
+      },
+      "dependencies": [
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.5.0"
+          }
+        },
+        {
+          "group": "androidx.core",
+          "module": "core-ktx",
+          "version": {
+            "requires": "1.19.1"
+          }
+        },
+        {
+          "group": "androidx.work",
+          "module": "work-runtime-ktx",
+          "version": {
+            "requires": "2.10.0"
+          },
+          "excludes": [
+            {
+              "group": "org.jetbrains.kotlin",
+              "module": "kotlin-stdlib-jdk8"
+            },
+            {
+              "group": "org.jetbrains.kotlin",
+              "module": "kotlin-stdlib-jdk7"
+            }
+          ]
+        },
+        {
+          "group": "com.squareup.okhttp3",
+          "module": "okhttp",
+          "version": {
+            "requires": "5.5.1"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-serialization-json",
+          "version": {
+            "requires": "1.13.0"
+          }
+        },
+        {
+          "group": "org.jetbrains.kotlinx",
+          "module": "kotlinx-coroutines-android",
+          "version": {
+            "requires": "1.11.0"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "mypush-sdk-0.4.0.aar",
+          "url": "mypush-sdk-0.4.0.aar",
+          "size": 207424,
+          "sha512": "9f6905477a4a22457e9a3a03c96ac76456444570ab80d29dde8a4973567de73a8564c962631f112f20dffb6bbcbe13a4202ee110f13bd9750716201e4dfdf3ed",
+          "sha256": "eb69345132913401ad82c2f4c275a2206a7b33e57bcc7a4dff8e136bd7a19917",
+          "sha1": "48463f416ca7d5b0f5a3b3aaf207ad70a98a1137",
+          "md5": "517b246c69334e3f29494e63c7b24ad7"
+        }
+      ]
+    },
+    {
+      "name": "releaseVariantReleaseSourcePublication",
+      "attributes": {
+        "org.gradle.category": "documentation",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.docstype": "sources",
+        "org.gradle.usage": "java-runtime"
+      },
+      "files": [
+        {
+          "name": "mypush-sdk-0.4.0-sources.jar",
+          "url": "mypush-sdk-0.4.0-sources.jar",
+          "size": 30163,
+          "sha512": "ceac9b76f77171276d490bf527356915e49552a63e85f3c4958debac7f76d97c7b855c78594fd347835e292bbe4fd547ad3ab5f1508474ce1e54a2901966092d",
+          "sha256": "a8bfb7e0719dd9a2d4682d462c10081e952cfb67763cc8ef84906dab91d3cb79",
+          "sha1": "309b0ec7fe52fb2e38e5ea30c4f8616e5db52051",
+          "md5": "bd7a54d305f3e42709ed2a5f5ae7bfa1"
+        }
+      ]
+    }
+  ]
+}
