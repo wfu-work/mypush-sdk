@@ -230,7 +230,7 @@ test("MyPushClient retries on 429 Retry-After, 5xx, and transient fetch errors",
     assert.equal(attempts, 3);
     assert.ok(keys[0]);
     assert.equal(new Set(keys).size, 1);
-    const req = { title: "Next" };
+    const req = { title: "Next", target: { broadcast: true } };
     await cli.push(req);
     assert.notEqual(keys[0], keys[3]);
     assert.equal("event_id" in req, false);
@@ -322,4 +322,27 @@ test("durable broadcast submission, retry identity and progress", async () => {
   }
   await assert.rejects(sdk.submitBroadcast({ target: { broadcast: true, tags: ["qa"] } }), TypeError);
   await assert.rejects(sdk.getBroadcast(""), TypeError);
+});
+
+test("empty and ambiguous targets fail locally", async () => {
+  let calls = 0;
+  const client = new MyPushClient({
+    serverUrl: "https://example.test", appId: "a", appSecret: "s",
+    fetchImpl: async (_, req) => {
+      calls++;
+      assert.equal(req.headers["X-MyPush-Target"], "explicit");
+      return new Response(JSON.stringify({ msg_id: "msg" }));
+    },
+  });
+  const opts = { title: "test", body: "text" };
+  await assert.rejects(client.push(opts), TypeError);
+  await assert.rejects(client.pushToTags([], opts), TypeError);
+  await assert.rejects(client.pushToTags(["  "], opts), TypeError);
+  await assert.rejects(client.pushToAlias("", opts), TypeError);
+  await assert.rejects(client.pushToDevice("  ", opts), TypeError);
+  await assert.rejects(client.pushTemplate("tpl", {}), TypeError);
+  await assert.rejects(client.push({ ...opts, target: { broadcast: true, aliases: ["qa"] } }), TypeError);
+  assert.equal(calls, 0);
+  await client.broadcast(opts);
+  assert.equal(calls, 1);
 });

@@ -18,10 +18,34 @@
 
 ---
 
+## Android v0.9.0 重连与补拉
+
+- WebSocket 握手收到 HTTP 503 或 429 时保留设备凭据。对正整数秒数的 `Retry-After`，客户端采用最多 60 秒的等待下限，再叠加最多 1 秒随机延迟，与本地指数退避取较长值。格式无效时沿用本地退避。连接持续至少 30 秒后，下一次断线才重置退避。
+- 网络切换时等待 250–2,000 毫秒再连接。已安排的重试不会被连续网络回调提前。首次启动仍立即连接。
+- 每次 HTTP 补拉最多 10 页，每页最多 50 条，按消息 ID 确认。若第 10 页确认后服务端仍提示有后续页，周期性 WorkManager 任务请求重试，具体调度时间由系统决定。`syncNow()` 保持单次同步语义。前台长连接可独立补齐尚未确认的消息。请按 `msg_id` 幂等处理可能重复的业务操作。
+
+本节仅涉及 Android 客户端。服务端 v0.9.0 与此前的 v1 协议兼容，Go、Node.js 和 Python 发送端不需要同步升级。下文 Android 依赖版本对应本地源码版本，远程接入前请确认该版本已发布。
+
+## v0.5.0 升级提示
+
+**结构化发送和模板发送必须明确指定目标。** Go、Node.js、Python 会在联网前拒绝空标签列表、空白标识、缺省目标和广播与定向条件混用。已有代码如果依赖默认群发，请改用 `Broadcast`、`broadcast` 或明确提供以下目标。新版 SDK 自动为同步结构化请求设置 `X-MyPush-Target: explicit`。
+
+| SDK | 定向示例 | 全员示例 |
+|---|---|---|
+| Go | `mypush.Target{Tags: []string{"ops"}}` | `mypush.Target{Broadcast: true}` |
+| Node.js | `{ tags: ["ops"] }` | `{ broadcast: true }` |
+| Python | `PushTarget(tags=["ops"])` | `PushTarget(broadcast=True)` |
+
+Go 简易发送 `PushSimple` 未提供别名选项时保留全员语义。指定 `WithAliases` 时须提供有效别名。旧版 SDK 可能将空标签列表编码成空对象，服务端默认兼容模式仍会将其作为全员广播处理。更新调用方后，建议在 v0.5.0 服务端设置 `MYPUSH_REQUIRE_EXPLICIT_TARGET=1` 并重启，禁止同步结构化推送省略目标。
+
+投递明细新增 `cancelled`，表示待发项因清理或撤销停止补投。已发往网络的消息仍有可能送达。广播任务状态和累计入箱数维持原有定义。
+
+Android 以 `msg_id` 识别同一消息的重复下发。服务端去重窗口结束后，复用同一 `event_id` 的新消息可以正常送达。升级前只保存了事件 ID 的本地去重记录无法映射回消息 ID，跨版本重投未确认消息时可能再次触发一次回调。建议宿主业务按消息 ID 幂等处理。
+
 ## ✨ 核心特性
 
 - **零 GMS、免第三方 App 的 Android 推送**：无需 Google Play 服务，也无需用户安装 ntfy 等第三方客户端，内置于业务 App 即可独立收发推送。
-- **逐条确认与补发**。Android 通过 WebSocket 接收实时消息，使用 WorkManager 定时补拉。两条通道都按消息 ID 确认，并对已接收的事件去重。
+- **逐条确认与补发**。Android 通过 WebSocket 接收实时消息，使用 WorkManager 定时补拉。两条通道都按消息 ID 确认并去重。
 - **国产 ROM 保活引导助手**：内置 `MyPushOemHelper` 与 `MyPushDiagnostics`，一键检测通知权限、电池优化与锁屏可见性，适配 vivo OriginOS / iQOO、小米 HyperOS / MIUI、华为 HarmonyOS / EMUI、OPPO / 一加 ColorOS。
 - **三套零第三方依赖服务端 SDK**：Go、Node.js (ESM + TypeScript 类型定义)、Python 均仅使用语言标准库实现，体积轻量，即插即用。
 - **严格双凭据权限隔离**：移动端与服务端密钥分离，避免业务发信密钥随 APK 泄露。
@@ -84,7 +108,7 @@ dependencyResolutionManagement {
 
 ```kotlin
 dependencies {
-    implementation("com.xiaoxi.mypush:mypush-sdk:0.4.0")
+    implementation("com.xiaoxi.mypush:mypush-sdk:0.9.0")
 }
 ```
 
@@ -217,7 +241,7 @@ go get github.com/wfu-work/mypush-sdk/go/mypush@latest
 ```
 
 > [!TIP]
-> 本仓库使用子模块 `go/go.mod`，发布 Git 标签时请使用 `go/v0.4.0` 格式以便 `go get` 精确解析版本。
+> 本仓库使用子模块 `go/go.mod`，发布 Git 标签时请使用 `go/v0.5.0` 格式以便 `go get` 精确解析版本。
 
 #### 使用示例
 
@@ -512,7 +536,7 @@ make test-all
 make build-sample
 
 # 一键编译并发布 Android SDK 至 GitHub Pages 免 Token 公共 Maven（gh-pages 分支）
-make publish-android-pages SDK_VERSION=0.4.0
+make publish-android-pages SDK_VERSION=0.9.0
 
 # 发布 Android SDK 到本机 ~/.m2（Maven Local）
 make publish-android-local
@@ -521,7 +545,7 @@ make publish-android-local
 make publish-android-static
 
 # 发布 Android SDK 到 GitHub Packages（需配置 GITHUB_ACTOR 与 GITHUB_TOKEN，或推送 v* 标签由 Actions 自动发布）
-GITHUB_ACTOR=wfu-work GITHUB_TOKEN=ghp_xxx make publish-android-github SDK_VERSION=0.4.0
+GITHUB_ACTOR=wfu-work GITHUB_TOKEN=ghp_xxx make publish-android-github SDK_VERSION=0.9.0
 ```
 
 > [!TIP]

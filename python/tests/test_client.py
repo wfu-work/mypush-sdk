@@ -78,6 +78,7 @@ class _TestHandler(BaseHTTPRequestHandler):
         if self.path == "/api/v1/broadcasts/msg_job/retry":
             return self.broadcast_job("running")
         if self.path == "/api/v1/push":
+            _TestHandler.target_mode = self.headers.get("X-MyPush-Target")
             _TestHandler.response_mode = self.headers.get("X-MyPush-Response")
             _TestHandler.push_calls += 1
             _TestHandler.keys.append(json.loads(raw).get("event_id"))
@@ -138,6 +139,24 @@ class MyPushPythonSDKTest(unittest.TestCase):
         _TestHandler.fail_sequence = []
         _TestHandler.delivery_payload = None
         self.base = f"http://127.0.0.1:{self.port}"
+
+    def test_invalid_target_never_reaches_network(self):
+        cli = MyPushClient(self.base, "app_py", "mps_py_secret")
+        for send in (
+            lambda: cli.push({"title": "test"}),
+            lambda: cli.push(PushRequest(title="test")),
+            lambda: cli.push_to_tags([], "t", "b"),
+            lambda: cli.push_to_tags(["  "], "t", "b"),
+            lambda: cli.push_to_alias(" ", "t", "b"),
+            lambda: cli.push_to_device("", "t", "b"),
+            lambda: cli.push_template("tpl"),
+            lambda: cli.push({"title": "test", "target": {"broadcast": True, "aliases": ["ops"]}}),
+        ):
+            with self.assertRaises(ValueError):
+                send()
+        self.assertEqual(_TestHandler.push_calls, 0)
+        cli.broadcast("test", "body")
+        self.assertEqual(_TestHandler.target_mode, "explicit")
 
     def test_broadcast_job(self):
         client = MyPushClient(self.base, "app_py", "mps_py_secret", retry_base_delay=0)
@@ -288,7 +307,7 @@ class MyPushPythonSDKTest(unittest.TestCase):
         self.assertEqual(_TestHandler.push_calls, 3)
         self.assertTrue(_TestHandler.keys[0])
         self.assertEqual(len(set(_TestHandler.keys)), 1)
-        request = {"title": "Next"}
+        request = {"title": "Next", "target": {"broadcast": True}}
         cli.push(request)
         self.assertNotEqual(_TestHandler.keys[0], _TestHandler.keys[3])
         self.assertNotIn("event_id", request)

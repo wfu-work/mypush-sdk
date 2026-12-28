@@ -372,7 +372,7 @@ func TestStableEventIDAcrossTransportRetries(t *testing.T) {
 	c := mypush.NewClient(srv.URL, "app", "secret", mypush.WithRetryBaseDelay(0))
 	ctx := context.Background()
 	for i := 0; i < 2; i++ {
-		if _, err := c.Push(ctx, mypush.PushRequest{Title: "duplicate text"}); err != nil {
+		if _, err := c.Push(ctx, mypush.PushRequest{Title: "duplicate text", Target: mypush.Target{Broadcast: true}}); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -510,5 +510,40 @@ func TestAsyncBroadcastIdentityAndProgress(t *testing.T) {
 	}
 	if _, err := c.SubmitBroadcast(ctx, mypush.PushRequest{Target: mypush.Target{Broadcast: true, Aliases: []string{"qa"}}}); err == nil {
 		t.Fatal("mixed target")
+	}
+}
+
+func TestInvalidTargetNeverReachesNetwork(t *testing.T) {
+	var calls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Header.Get("X-MyPush-Target") != "explicit" {
+			t.Error("missing explicit target header")
+		}
+		fmt.Fprint(w, `{"msg_id":"m"}`)
+	}))
+	defer srv.Close()
+	c := mypush.NewClient(srv.URL, "app", "secret")
+	ctx := context.Background()
+	check := func(_ *mypush.PushResponse, err error) {
+		t.Helper()
+		if err == nil {
+			t.Error("invalid target accepted")
+		}
+	}
+	check(c.Push(ctx, mypush.PushRequest{Title: "test"}))
+	check(c.PushToAlias(ctx, " ", "t", "b", "", ""))
+	check(c.PushToDevice(ctx, "", "t", "b", "", ""))
+	check(c.PushToTags(ctx, nil, "t", "b"))
+	check(c.PushToTags(ctx, []string{" "}, "t", "b"))
+	check(c.PushTemplate(ctx, "t", nil, mypush.Target{Broadcast: true, Tags: []string{"ops"}}))
+	check(c.PushSimple(ctx, "event", "t", "b", mypush.WithAliases()))
+	check(c.PushSimple(ctx, "event", "t", "b", mypush.WithAliases(" ")))
+	check(c.PushSimple(ctx, "event", "t", "b", mypush.WithAliases("admin", " ")))
+	if calls.Load() != 0 {
+		t.Fatal("invalid requests sent", calls.Load())
+	}
+	if _, err := c.Broadcast(ctx, "t", "b"); err != nil || calls.Load() != 1 {
+		t.Fatal(err)
 	}
 }

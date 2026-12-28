@@ -4,11 +4,12 @@ import android.content.Context
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.xiaoxi.mypush.sdk.MyPush
+import kotlinx.coroutines.CancellationException
 
 /**
  * Periodic WorkManager fallback worker that pulls unacknowledged messages from
- * `/api/v1/sdk/pull` and posts `/api/v1/sdk/ack`, guaranteeing zero message loss even if
- * an aggressive OEM ROM suspends the foreground WebSocket service during deep Doze.
+ * `/api/v1/sdk/pull` and posts `/api/v1/sdk/ack`. Each run is bounded. Ask
+ * WorkManager for a continuation when the last page still has a backlog.
  */
 internal class PullSyncWorker(
     appContext: Context,
@@ -19,10 +20,11 @@ internal class PullSyncWorker(
         if (!MyPush.ensureRestored(applicationContext)) {
             return Result.success()
         }
-        return runCatching {
-            MyPush.pullAndProcessOffline()
-            Result.success()
-        }.getOrElse {
+        return try {
+            if (MyPush.syncOfflinePages().more) Result.retry() else Result.success()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
             Result.retry()
         }
     }

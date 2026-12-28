@@ -58,6 +58,8 @@ class PushTarget:
             out["aliases"] = self.aliases
         if self.tags:
             out["tags"] = self.tags
+        if not isinstance(self.broadcast, bool):
+            raise ValueError("broadcast must be boolean")
         if self.broadcast:
             out["broadcast"] = True
         return out
@@ -75,7 +77,7 @@ class PushRequest:
     deep_link: str = ""
     ttl_sec: int = 0
     data: Dict[str, str] = field(default_factory=dict)
-    target: PushTarget = field(default_factory=lambda: PushTarget(broadcast=True))
+    target: PushTarget = field(default_factory=PushTarget)
 
     def to_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {"target": self.target.to_dict()}
@@ -245,6 +247,21 @@ def _parse_retry_after(value: Optional[str]) -> Optional[float]:
     return None
 
 
+def _validate_target(target: Any) -> None:
+    keys = {"device_ids", "aliases", "tags"}
+    if not isinstance(target, dict) or set(target) - keys - {"broadcast"}:
+        raise ValueError("An explicit push target is required")
+    count = 0
+    for key in keys:
+        values = target.get(key, [])
+        if not isinstance(values, (list, tuple)) or any(not isinstance(v, str) or not v.strip() for v in values):
+            raise ValueError("Target selectors must contain non-blank strings")
+        count += len(values)
+    broadcast = target.get("broadcast", False)
+    if not isinstance(broadcast, bool) or broadcast == bool(count):
+        raise ValueError("Provide a non-empty target or only broadcast=True")
+
+
 class MyPushClient:
     """Zero-dependency HTTP client for sending pushes via MyPush Push Center."""
 
@@ -283,6 +300,8 @@ class MyPushClient:
         if payload is not None:
             body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
             headers["Content-Type"] = "application/json"
+            if path == "/api/v1/push":
+                headers["X-MyPush-Target"] = "explicit"
             if not self.inline_deliveries:
                 headers["X-MyPush-Response"] = "summary"
         if path.startswith(("/api/v1/push", "/api/v1/broadcasts")):
@@ -328,6 +347,7 @@ class MyPushClient:
 
     def push(self, req: Union[PushRequest, Dict[str, Any]]) -> PushResponse:
         payload = req.to_dict() if isinstance(req, PushRequest) else dict(req)
+        _validate_target(payload.get("target"))
         payload["event_id"] = (payload.get("event_id") or "").strip() or f"evt_{uuid.uuid4().hex}"
         data = self._request("POST", "/api/v1/push", payload)
         return PushResponse.from_dict(data)
@@ -479,7 +499,8 @@ class MyPushClient:
     def submit_broadcast(self, req: Union[PushRequest, Dict[str, Any]]) -> BroadcastJob:
         """Accept a structured or templated broadcast, retaining one event ID across retries."""
         payload = req.to_dict() if isinstance(req, PushRequest) else dict(req)
-        target = payload.get("target") or {}
+        _validate_target(payload.get("target"))
+        target = payload["target"]
         if target.get("broadcast") is not True or any(target.get(key) for key in ("aliases", "tags", "device_ids")):
             raise ValueError("Async broadcast requires a broadcast-only target")
         payload["event_id"] = (payload.get("event_id") or "").strip() or f"evt_{uuid.uuid4().hex}"
@@ -514,7 +535,7 @@ class MyPushClient:
             PushRequest(
                 template_code=template_code,
                 vars=dict(vars) if vars else {},
-                target=target or PushTarget(broadcast=True),
+                target=target if target is not None else PushTarget(),
                 priority=priority,
                 deep_link=deep_link,
                 event_id=event_id,

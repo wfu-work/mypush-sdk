@@ -66,6 +66,27 @@ function buildShortcutPayload(
   };
 }
 
+function validateTarget(target) {
+  if (!target || typeof target !== "object" || Array.isArray(target)) {
+    throw new TypeError("An explicit push target is required");
+  }
+  const keys = ["aliases", "device_ids", "tags"];
+  let count = 0;
+  for (const key of keys) {
+    if (!(key in target)) continue;
+    const values = target[key];
+    if (!Array.isArray(values) || values.some(v => typeof v !== "string" || !v.trim())) {
+      throw new TypeError("Target selectors must contain non-blank strings");
+    }
+    count += values.length;
+  }
+  if (Object.keys(target).some(k => k !== "broadcast" && !keys.includes(k)) ||
+      ("broadcast" in target && typeof target.broadcast !== "boolean") ||
+      (target.broadcast === true) === (count > 0)) {
+    throw new TypeError("Provide a non-empty target or only broadcast=true");
+  }
+}
+
 export class MyPushClient {
   /**
    * @param {object} opts
@@ -157,10 +178,12 @@ export class MyPushClient {
    * @param {object} req
    */
   async push(req) {
+    validateTarget(req.target);
     return this._requestJson("/api/v1/push", {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
+        "X-MyPush-Target": "explicit",
         ...(!this.inlineDeliveries && { "X-MyPush-Response": "summary" }),
         "X-App-Id": this.appId,
         Authorization: `Bearer ${this.appSecret}`,
@@ -176,6 +199,7 @@ export class MyPushClient {
 
   /** Submit a structured broadcast, including template variables if needed. */
   async submitBroadcast(req) {
+    validateTarget(req.target);
     const t = req.target;
     if (t?.broadcast !== true || t.aliases?.length || t.tags?.length || t.device_ids?.length) {
       throw new TypeError("Async broadcast requires a broadcast-only target");
@@ -255,7 +279,7 @@ export class MyPushClient {
    * Omits `priority` unless explicitly specified in `extra`, so the template's
    * server-configured priority takes effect.
    */
-  async pushTemplate(templateCode, vars = {}, target = { broadcast: true }, extra = {}) {
+  async pushTemplate(templateCode, vars = {}, target, extra = {}) {
     const {
       priority,
       deepLink,

@@ -448,14 +448,18 @@ object MyPush {
 
     // A live push may overtake a delayed message. lastSeq is telemetry only.
     // Start at zero even on v0.1 servers, which still apply a cursor filter.
-    internal suspend fun pullAndProcessOffline(): Int = pullMutex.withLock {
-        if (revoked.get()) return 0
-        val st = store ?: return 0
-        val api = apiClient ?: return 0
+    internal suspend fun pullAndProcessOffline(): Int = syncOfflinePages().processed
+
+    internal data class OfflineSync(val processed: Int = 0, val more: Boolean = false)
+
+    internal suspend fun syncOfflinePages(): OfflineSync = pullMutex.withLock {
+        if (revoked.get()) return OfflineSync()
+        val st = store ?: return OfflineSync()
+        val api = apiClient ?: return OfflineSync()
 
         if (st.isMetadataDirty()) {
             runSafely { syncMetadata() }
-            if (revoked.get()) return 0
+            if (revoked.get()) return OfflineSync()
         }
 
         var processed = 0
@@ -481,14 +485,17 @@ object MyPush {
             st.updateLastSeq(pulled.messages.maxOf { it.seq })
             processed += ids.size
             if (!(pulled.hasMore ?: (ids.size >= PULL_PAGE_LIMIT))) break
+            if (page == MAX_PULL_PAGES - 1) return OfflineSync(processed, more = true)
         }
-        processed
+        OfflineSync(processed)
     }
 
     internal fun handleIncomingMessage(msg: MyPushMessage, advanceSeq: Boolean = true): Boolean {
         val st = store ?: return false
         if (advanceSeq) st.updateLastSeq(msg.seq)
-        val dedupKey = msg.eventId.ifBlank { msg.msgId }
+        // A new acceptance may legitimately reuse an event ID after the server's
+        // idempotency window. Only a redelivery of the same message is a duplicate.
+        val dedupKey = if (msg.msgId.isNotBlank()) "msg:${msg.msgId}" else msg.eventId
         if (dedupKey.isNotBlank() && !st.markEventSeenIfNew(dedupKey)) {
             return false // Already displayed within 24h dedup window
         }

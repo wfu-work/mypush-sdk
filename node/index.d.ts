@@ -24,7 +24,7 @@ export interface PushRequest {
   deep_link?: string;
   ttl_sec?: number;
   data?: Record<string, string>;
-  target?: PushTarget;
+  target: PushTarget;
 }
 
 export interface PushDelivery {
@@ -146,8 +146,8 @@ export declare class MyPushClient {
   retryBroadcast(msgId: string): Promise<BroadcastJob>;
   pushTemplate(
     templateCode: string,
-    vars?: Record<string, string>,
-    target?: PushTarget,
+    vars: Record<string, string> | undefined,
+    target: PushTarget,
     extra?: PushTemplateExtraOptions
   ): Promise<PushResponse>;
   health(): Promise<HealthResponse>;

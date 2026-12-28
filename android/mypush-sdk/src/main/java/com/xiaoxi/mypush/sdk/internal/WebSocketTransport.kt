@@ -29,7 +29,7 @@ import kotlin.random.Random
  * - Automatic HMAC registration and replay of unacknowledged messages on connect
  * - Immediate `{"type":"ack"}` frame reply for every incoming push frame (isolated from host callback errors)
  * - Adaptive application-level ping/pong heartbeat + idle/pong watchdog + OkHttp transport pingInterval
- * - Jittered (±25%) exponential backoff reconnect (2s -> 60s) and immediate network-change reconnect
+ * - Jittered retries, respecting server overload hints even across network-change callbacks
  */
 internal class WebSocketTransport(
     private val apiClient: PushApiClient,
@@ -63,6 +63,7 @@ internal class WebSocketTransport(
     private var heartbeatJob: Job? = null
     private var reconnectJob: Job? = null
     private var backoffMs: Long = initialBackoffMs
+    private var connectedAtMs: Long = 0L
 
     private val lastInboundAtMs = AtomicLong(0L)
     private val lastPingSentAtMs = AtomicLong(0L)
@@ -103,11 +104,17 @@ internal class WebSocketTransport(
     }
 
     override fun reconnectNow() {
-        if (!running.get()) return
         synchronized(stateLock) {
-            backoffMs = initialBackoffMs
+            // A Wi-Fi restoration may notify the entire fleet at once. Do
+            // not let redundant callbacks override an existing Retry-After.
+            if (!running.get() || reconnectJob?.isActive == true) return
+            val gen = currentGeneration
+            val waitMs = 250L + (randomDouble().coerceIn(0.0, 1.0) * 1_750L).toLong()
+            reconnectJob = scope.launch {
+                delay(waitMs)
+                connectInternal(expectedGen = gen)
+            }
         }
-        connectInternal()
     }
 
     internal fun isConnectedOrConnecting(): Boolean = synchronized(stateLock) {
@@ -199,7 +206,7 @@ internal class WebSocketTransport(
                     false
                 } else {
                     activeWs = webSocket
-                    backoffMs = initialBackoffMs
+                    connectedAtMs = nowMs()
                     currentState = ConnectionState.CONNECTED
                     true
                 }
@@ -289,13 +296,19 @@ internal class WebSocketTransport(
             if (statusCode == 401) {
                 store.clearDeviceAuth()
             }
-            scheduleReconnect(disconnectGen)
+            val retryAfter = if (statusCode == 503 || statusCode == 429) response?.header("Retry-After") else null
+            scheduleReconnect(disconnectGen, retryAfter)
         }
     }
 
     private fun transitionToDisconnected(gen: Long): Long? {
         val nextGen = synchronized(stateLock) {
             if (currentGeneration != gen) return null
+            // A successful HTTP upgrade followed by immediate disconnect
+            // must not reset exponential backoff on every attempt.
+            if (currentState == ConnectionState.CONNECTED && nowMs() - connectedAtMs >= STABLE_CONNECTION_MS) {
+                backoffMs = initialBackoffMs
+            }
             val advanced = connectionId.incrementAndGet()
             currentGeneration = advanced
             connectingGeneration = 0L
@@ -312,7 +325,7 @@ internal class WebSocketTransport(
     private fun handleRevoked(gen: Long) {
         val wsToClose: WebSocket?
         val accepted = synchronized(stateLock) {
-            if (currentGeneration != gen && running.get()) return
+            if (currentGeneration != gen || !running.get()) return
             running.set(false)
             currentGeneration = connectionId.incrementAndGet()
             connectingGeneration = 0L
@@ -383,12 +396,12 @@ internal class WebSocketTransport(
         }
     }
 
-    private fun scheduleReconnect(expectedGen: Long) {
+    private fun scheduleReconnect(expectedGen: Long, retryAfter: String? = null) {
         val waitMs: Long
         synchronized(stateLock) {
             if (!running.get() || currentGeneration != expectedGen) return
             reconnectJob?.cancel()
-            waitMs = computeJitteredDelayMs(backoffMs, randomDouble())
+            waitMs = computeReconnectDelayMs(backoffMs, retryAfter, randomDouble())
             backoffMs = (backoffMs * 2L).coerceAtMost(MAX_BACKOFF_MS)
             reconnectJob = scope.launch {
                 delay(waitMs)
@@ -400,6 +413,17 @@ internal class WebSocketTransport(
     }
 
     companion object {
+        private const val STABLE_CONNECTION_MS = 30_000L
+
+        internal fun computeReconnectDelayMs(baseMs: Long, retryAfter: String?, randomFraction: Double): Long {
+            val local = computeJitteredDelayMs(baseMs, randomFraction)
+            val seconds = retryAfter?.trim()?.toLongOrNull()?.takeIf { it > 0L } ?: return local
+            // The server emits delta-seconds. Bound untrusted proxy values
+            // before multiplication, then spread clients beyond the floor.
+            val floor = seconds.coerceAtMost(60L) * 1_000L
+            return maxOf(local, floor + (randomFraction.coerceIn(0.0, 1.0) * 1_000L).toLong())
+        }
+
         internal const val INITIAL_BACKOFF_MS = 2_000L
         internal const val MAX_BACKOFF_MS = 60_000L
         internal const val MIN_IDLE_TIMEOUT_MS = 45_000L

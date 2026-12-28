@@ -235,13 +235,11 @@ func WithData(data map[string]string) PushOption {
 // WithAliases targets specific user aliases when calling PushSimple (?alias=a,b).
 func WithAliases(aliases ...string) PushOption {
 	return func(o *PushOptions) {
-		var filtered []string
-		for _, a := range aliases {
-			if trimmed := strings.TrimSpace(a); trimmed != "" {
-				filtered = append(filtered, trimmed)
-			}
+		// A non-nil slice records that the caller requested targeting.
+		o.Aliases = make([]string, len(aliases))
+		for i, a := range aliases {
+			o.Aliases[i] = strings.TrimSpace(a)
 		}
-		o.Aliases = filtered
 	}
 }
 
@@ -519,9 +517,28 @@ func (c *Client) ListDeliveries(ctx context.Context, msgID, cursor string, limit
 	return &page, nil
 }
 
+// validate requires an explicit audience even when talking to a legacy server.
+func (t Target) validate() error {
+	hasSelectors := len(t.DeviceIDs)+len(t.Aliases)+len(t.Tags) > 0
+	if hasSelectors == t.Broadcast {
+		return errors.New("mypush: provide a non-empty target or only broadcast=true")
+	}
+	for _, values := range [][]string{t.DeviceIDs, t.Aliases, t.Tags} {
+		for _, v := range values {
+			if strings.TrimSpace(v) == "" {
+				return errors.New("mypush: blank target selector")
+			}
+		}
+	}
+	return nil
+}
+
 // Push dispatches a structured push request to POST /api/v1/push.
 func (c *Client) Push(ctx context.Context, req PushRequest) (*PushResponse, error) {
 	if err := c.Validate(); err != nil {
+		return nil, err
+	}
+	if err := req.Target.validate(); err != nil {
 		return nil, err
 	}
 	req.EventID = eventID(req.EventID)
@@ -530,6 +547,7 @@ func (c *Client) Push(ctx context.Context, req PushRequest) (*PushResponse, erro
 		return nil, fmt.Errorf("marshal push request: %w", err)
 	}
 	headers := c.pushHeaders("application/json")
+	headers["X-MyPush-Target"] = "explicit"
 	raw, err := c.doRequest(ctx, http.MethodPost, c.serverURL+"/api/v1/push", headers, body, maxPushResponseBytes)
 	if err != nil {
 		return nil, err
@@ -615,7 +633,15 @@ func (c *Client) PushSimple(ctx context.Context, eventType, title, body string, 
 		}
 	}
 	endpoint := fmt.Sprintf("%s/push/%s/%s", c.serverURL, url.PathEscape(c.appID), url.PathEscape(evType))
-	if len(po.Aliases) > 0 {
+	if po.Aliases != nil {
+		if len(po.Aliases) == 0 {
+			return nil, errors.New("mypush: WithAliases requires a non-empty alias")
+		}
+		for _, alias := range po.Aliases {
+			if strings.Contains(alias, ",") || strings.TrimSpace(alias) == "" {
+				return nil, errors.New("mypush: pass each non-empty alias separately")
+			}
+		}
 		q := url.Values{}
 		q.Set("alias", strings.Join(po.Aliases, ","))
 		endpoint += "?" + q.Encode()

@@ -460,6 +460,81 @@ class MyPushSdkUnitTests {
     }
 
     @Test
+    fun overloadBackoffSurvivesNetworkCallbacksAndPreservesAuth() {
+        assertEquals(2_000L, WebSocketTransport.computeReconnectDelayMs(2_000, "invalid", 0.5))
+        assertEquals(2_000L, WebSocketTransport.computeReconnectDelayMs(2_000, "-1", 0.5))
+        assertEquals(4_500L, WebSocketTransport.computeReconnectDelayMs(2_000, " 4 ", 0.5))
+        assertEquals(8_000L, WebSocketTransport.computeReconnectDelayMs(8_000, "4", 0.5))
+        assertEquals(61_000L, WebSocketTransport.computeReconnectDelayMs(2_000, Long.MAX_VALUE.toString(), 1.0))
+
+        val store = DeviceStore(InMemoryKV())
+        store.saveRegistration("dev_busy", "mpd_busy", 0L, 30)
+        val busy = CountDownLatch(1)
+        val retried = CountDownLatch(1)
+        val attempts = AtomicInteger()
+        val transport = WebSocketTransport(
+            apiClient = PushApiClient("https://push.example.com"),
+            store = store,
+            tokenProvider = { store.deviceToken() },
+            onMessage = {},
+            initialBackoffMs = 10L,
+            randomDouble = { 0.0 },
+            webSocketFactory = { _, req, listener ->
+                val ws = FakeWebSocket(req)
+                if (attempts.incrementAndGet() == 1) {
+                    val response = Response.Builder().request(req).protocol(okhttp3.Protocol.HTTP_1_1)
+                        .code(503).message("Busy").header("Retry-After", "1").build()
+                    listener.onFailure(ws, IOException("upgrade refused"), response)
+                    busy.countDown()
+                } else {
+                    retried.countDown()
+                }
+                ws
+            },
+        )
+        try {
+            transport.start()
+            assertTrue(busy.await(3, TimeUnit.SECONDS))
+            repeat(3) { transport.reconnectNow() }
+            assertFalse(retried.await(500, TimeUnit.MILLISECONDS))
+            assertTrue(retried.await(3, TimeUnit.SECONDS))
+            assertEquals(2, attempts.get())
+            assertEquals("mpd_busy", store.deviceToken())
+        } finally {
+            transport.close()
+        }
+    }
+
+    @Test
+    fun offlineSyncYieldsAndResumesAfterTenConfirmedPages() = runBlocking {
+        val server = MockWebServer()
+        for (i in 1..11) {
+            server.enqueue(MockResponse().setBody(
+                """{"messages":[{"seq":$i,"msg_id":"m$i","title":"T","body":"B"}],"latest_seq":$i,"has_more":${i < 11}}""",
+            ))
+            server.enqueue(MockResponse().setBody("""{"acked":1}"""))
+        }
+        server.start()
+        try {
+            val store = DeviceStore(InMemoryKV())
+            store.saveRegistration("dev_backlog", "mpd_backlog", 0L, 30)
+            MyPush.initForTesting(
+                config = MyPushConfig(server.url("/").toString(), "app_demo", "mpc_key"),
+                store = store,
+                apiClient = PushApiClient(server.url("/").toString()),
+            )
+            assertEquals(MyPush.OfflineSync(10, more = true), MyPush.syncOfflinePages())
+            assertEquals(20, server.requestCount)
+            assertEquals(10L, store.lastSeq())
+            assertEquals(MyPush.OfflineSync(1), MyPush.syncOfflinePages())
+            assertEquals(11L, store.lastSeq())
+            assertEquals(22, server.requestCount)
+        } finally {
+            server.shutdown()
+        }
+    }
+
+    @Test
     fun webSocketTransportPreventsDeadlockWhenOnFailureFiresBeforeNewWebSocketReturns() {
         val store = DeviceStore(InMemoryKV())
         store.saveRegistration("dev_race", "mpd_race_tok", 0L, 30)
@@ -783,6 +858,26 @@ class MyPushSdkUnitTests {
         } finally {
             server.shutdown()
         }
+    }
+
+    @Test
+    fun messageDedupAllowsReusedEventIdButDropsRedelivery() {
+        val config = MyPushConfig("https://example.test", "app_demo", "mpc_key")
+        val store = DeviceStore(InMemoryKV())
+        MyPush.initForTesting(
+            config = config,
+            store = store,
+            apiClient = PushApiClient(config.serverUrl),
+            listener = object : MyPushListener {
+                override fun onMessageReceived(message: MyPushMessage) = true
+            },
+        )
+        val first = MyPushMessage(seq = 1, msgId = "first", eventId = "reused")
+        val second = first.copy(seq = 2, msgId = "second")
+        assertTrue(MyPush.handleIncomingMessage(first))
+        assertFalse(MyPush.handleIncomingMessage(first))
+        assertTrue(MyPush.handleIncomingMessage(second))
+        assertFalse(MyPush.handleIncomingMessage(second))
     }
 
     @Test

@@ -2,6 +2,8 @@
 
 Zero-dependency Python server SDK for [MyPush](https://github.com/wfu-work/mypush) self-hosted push notification center.
 
+Starting in v0.5.0, `push` and `push_template` require an explicit target. To reach all devices, call `broadcast` or pass `PushTarget(broadcast=True)`. Empty tag lists and blank identifiers raise `ValueError` before any network request.
+
 ## Install
 
 ```bash

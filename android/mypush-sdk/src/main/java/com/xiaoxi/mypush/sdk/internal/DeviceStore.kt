@@ -51,7 +51,7 @@ internal class SharedPrefsKeyValueStore(context: Context) : KeyValueStore {
 
 /**
  * Persists SDK registration credentials, monotonic `lastSeq` telemetry, full [MyPushConfig],
- * metadata sync state, and a JSON-encoded 24-hour LRU deduplication ring for incoming `eventId`s.
+ * metadata sync state, and a JSON-encoded 24-hour LRU deduplication ring for incoming message IDs.
  */
 internal class DeviceStore(
     private val kv: KeyValueStore,
@@ -198,7 +198,7 @@ internal class DeviceStore(
     /**
      * Records [eventId] in a JSON-backed bounded 24-hour dedup ring (up to 1,000 entries).
      * Prunes expired (>24h) entries on read/write and supports arbitrary characters including `;`.
-     * Returns `true` if this is a brand-new event (should notify), or `false` if duplicate.
+     * Returns `true` if this is a brand-new message (should notify), or `false` if duplicate.
      */
     fun markEventSeenIfNew(eventId: String): Boolean = synchronized(lock) {
         val clean = eventId.trim()
